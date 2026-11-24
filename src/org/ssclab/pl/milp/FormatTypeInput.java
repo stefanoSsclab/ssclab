@@ -23,7 +23,11 @@ public interface FormatTypeInput {
 		/**
 		 *  The type of format present in the Input object is coefficients 
 		 */
-		COEFF
+		COEFF,
+		/**
+		 *  The problem is expressed in MPS (Mathematical Programming System) format
+		 */
+		MPS
 		
 	}
 

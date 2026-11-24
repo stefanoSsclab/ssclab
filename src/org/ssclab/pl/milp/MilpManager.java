@@ -87,7 +87,20 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 		this.father=father;
 		this.father.father_pl_original_zero=pl_current.clone(); 
 	}
+
+	/**
+	 * Constructor that accepts a pre-built PLProblem (used for MPS format).
+	 */
 	
+	MilpManager(PLProblem pl_problem, MILP father) throws Exception {
+		id=createId();
+		pl_current=pl_problem;
+		pl_current.configureBinary();
+		pl_current.configureSemicont();
+		this.father=father;
+		this.father.father_pl_original_zero=pl_current.clone();
+	}
+
 	void setEpsilons(Epsilons epsilons) {
 		this.epsilons=epsilons;
 	}

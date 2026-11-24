@@ -106,7 +106,7 @@ import org.ssclab.pl.milp.SolutionType;
 			somma_valori_C= new double[dim_c];
 			
 			if(row_bases > -1) {
-				if( !(value_c==0.0)) {           //ATTENZIONEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+				if( (Math.abs(value_c) > epsilon)) {           //ATTENZIONEEEEEEEEEEEEEEEEEEEEEEE prima era: value_c!=0.0
 					for(int _k=0;_k<dim_c ;_k++) {
 						if((isIndexInBase(_k) < 0)) {   //??????????????????????????????????????????????
 							//double value =matrixPhase1.getCell(row_bases, _k) * value_c;

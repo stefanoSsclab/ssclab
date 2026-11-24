@@ -103,8 +103,40 @@ public final class MILP  {
 		this.milp_initiale = new MilpManager(fo,list_constraints,list_var,scan_const.getArraysProblem(),this);
 		setAllEpsilon();
 	}
-	
-	
+
+
+	/**
+	 * Constructor for use with the problem statement in MPS format stored in a String.
+	 *
+	 * @param mps_input The string containing the MILP problem in MPS format
+	 * @param format    Must be FormatType.MPS
+	 * @throws Exception An exception is thrown if the problem is not correctly formulated
+	 */
+	public MILP(String mps_input, FormatType format) throws Exception {
+		if (format != FormatType.MPS) throw new LPException("FormatType must be MPS for this constructor");
+		PLProblem pl_original = CreatePLProblem.createFromMPS(mps_input, true);
+		this.milp_initiale = new MilpManager(pl_original, this);
+		setAllEpsilon();
+	}
+
+	/**
+	 * Constructor for use with the problem statement in MPS format stored in a file.
+	 *
+	 * @param path   The path to the MPS file
+	 * @param format Must be FormatType.MPS
+	 * @throws Exception An exception is thrown if the problem is not correctly formulated
+	 */
+	public MILP(Path path, FormatType format) throws Exception {
+		if (format != FormatType.MPS) throw new LPException("FormatType must be MPS for this constructor");
+		PLProblem pl_original;
+		try (BufferedReader br = Files.newBufferedReader(path)) {
+			pl_original = CreatePLProblem.createFromMPS(br, true);
+		}
+		this.milp_initiale = new MilpManager(pl_original, this);
+		setAllEpsilon();
+	}
+
+
 	/**
 	 * Constructor of a MILP object for solving problems formulated in inequality format contained in
 	 * an ArrayList of Strings.
@@ -475,6 +507,7 @@ public final class MILP  {
 
 									milp.setIntegerIfOptimal();
 									lb.value= milp.getOptimumValue();
+									System.out.println("LB_VALUE:"+lb.value);
 									lb.milp=milp;
 									type_solution=SolutionType.OPTIMUM; 
 									//se devo cercare solo una soluzione ammissibile , ma non ottima

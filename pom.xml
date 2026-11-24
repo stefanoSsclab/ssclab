@@ -4,7 +4,7 @@
 	<modelVersion>4.0.0</modelVersion>
 	<groupId>org.ssclab</groupId> 
 	<artifactId>SSC-LP</artifactId> 
-	<version>4.7.8</version>
+	<version>4.7.9</version>
 	<name>SSC LP Solver</name>
 	<description>Library for linear programming</description>
 	<url>https://www.ssclab.org/</url>
@@ -42,7 +42,13 @@
 			<name>GNU General Public License, Version 3</name>
 			<url>https://www.gnu.org/licenses/gpl-3.0.en.html</url>
 			<distribution>repo</distribution>
-			<comments>The GNU General Public License is a free, copyleft license for software and other kinds of works.</comments>
+			<comments>The GNU General Public License is a free, copyleft license
+				for software and other kinds of works.</comments>
+		</license>
+		<license>
+			<name>The Apache Software License, Version 2.0</name>
+			<url>http://www.apache.org/licenses/LICENSE-2.0.txt</url>
+			<distribution>repo</distribution>
 		</license>
 	</licenses>
 
@@ -85,11 +91,11 @@
 						<arg>-Xlint:unchecked</arg>
 					</compilerArgs>
 					<excludes> 
-			
+				
 						<exclude>xample/**</exclude>
 						<exclude>xdemo/**</exclude>
 						<exclude>test/**</exclude>
-					<!--	 
+						<!-- 
  					-->
 					</excludes>
 					<source>10</source>
@@ -109,10 +115,12 @@
 						</goals>
 						<configuration>
 							<excludes>
+								
 								<exclude>xample/**</exclude>
 								<exclude>xdemo/**</exclude>
 								<exclude>test/**</exclude>
-								<exclude>vrpTest/**</exclude>
+								<!--
+								-->
 							</excludes>
 						</configuration>
 					</execution>
@@ -167,10 +175,10 @@
 					</execution>
 				</executions>
 			</plugin>
-<!--			
+			
 
 
-
+    
 			 <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>
@@ -194,16 +202,17 @@
                     </execution>
                 </executions>
             </plugin>
+			 <!--
             -->
-<!--
 
+			<!--
 			<plugin>
 				<groupId>com.github.spotbugs</groupId>
 				<artifactId>spotbugs-maven-plugin</artifactId>
 				<version>4.8.6.6</version>
 			</plugin>
 			
--->
+
 	
 			<plugin>
 				<groupId>org.sonatype.central</groupId>
@@ -216,8 +225,8 @@
 					<autoPublish>true</autoPublish>
 				</configuration>
 			</plugin>
-		
 
+	 -->	
 		
 	
 

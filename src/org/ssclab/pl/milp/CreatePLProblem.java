@@ -2,10 +2,13 @@ package org.ssclab.pl.milp;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.TreeSet;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-import org.ssclab.datasource.DataSource;
+import org.ssclab.datasource.DataSource; 
 import org.ssclab.datasource.DataSourceException;
 import org.ssclab.i18n.RB;
 import org.ssclab.log.SscLevel;
@@ -733,5 +736,178 @@ import org.ssclab.pl.milp.Variable.TYPE_VAR;
 				throw new LPException(RB.format("it.ssc.pl.milp.CreateMilpProblem.msg48", constraint.getRel(),n)); 		 
 			}
 		}
+	}
+
+	protected static PLProblem createFromMPS(String mpsContent, boolean isMilp) throws Exception {
+		ScanMPS mps = new ScanMPS(mpsContent);
+		return buildPLProblemFromMPS(mps, isMilp);
+	}
+
+	protected static PLProblem createFromMPS(java.io.BufferedReader br, boolean isMilp) throws Exception {
+		ScanMPS mps = new ScanMPS(br);
+		return buildPLProblemFromMPS(mps, isMilp);
+	}
+
+	private static PLProblem buildPLProblemFromMPS(ScanMPS mps, boolean isMilp) throws Exception {
+		if (!isMilp && mps.isMilpProblem()) {
+			throw new LPException(RB.getString("it.ssc.pl.milp.CreateMilpProblem.msg5"));
+		}
+
+		LinkedHashMap<String, Integer> varIndex = mps.getVarIndex();
+		int N = varIndex.size();
+
+		PLProblem lp = new PLProblem(N);
+
+		// Set variable names
+		for (Map.Entry<String, Integer> entry : varIndex.entrySet()) {
+			lp.setNameVar(entry.getValue(), entry.getKey());
+		}
+
+		// Set objective function (MPS default is MIN)
+		String objRow = mps.getObjectiveRowName();
+		if (mps.getGoalType() == GoalType.MAX) lp.setTargetObjFunction(MAX);
+		else lp.setTargetObjFunction(MIN);
+
+		HashMap<String, Double> objCoeffs = mps.getMatrixA().get(objRow);
+		if (objCoeffs != null) {
+			for (Map.Entry<String, Double> e : objCoeffs.entrySet()) {
+				Integer idx = varIndex.get(e.getKey());
+				if (idx != null) lp.setCjOF(idx, e.getValue());
+			}
+		}
+
+		// Add constraints
+		LinkedHashMap<String, String> rowTypes = mps.getRowTypes();
+		HashMap<String, HashMap<String, Double>> matrixA = mps.getMatrixA();
+		HashMap<String, Double> rhsValues = mps.getRhsValues();
+		HashMap<String, Double> rangeValues = mps.getRangeValues();
+
+		for (Map.Entry<String, String> rowEntry : rowTypes.entrySet()) {
+			String rowName = rowEntry.getKey();
+			String rowType = rowEntry.getValue();
+			if (rowName.equals(objRow)) continue; // skip objective row
+
+			String rt = rowType.toUpperCase();
+			if (!rt.equals("L") && !rt.equals("G") && !rt.equals("E")) continue;
+
+			InternalConstraint.TYPE_CONSTR consType;
+			if (rt.equals("L")) consType = InternalConstraint.TYPE_CONSTR.LE;
+			else if (rt.equals("G")) consType = InternalConstraint.TYPE_CONSTR.GE;
+			else consType = InternalConstraint.TYPE_CONSTR.EQ;
+
+			double bValue = rhsValues.getOrDefault(rowName, 0.0);
+			HashMap<String, Double> rowCoeffs = matrixA.get(rowName);
+
+			Double rangeVal = rangeValues.get(rowName);
+			if (rangeVal != null) {
+				// Handle RANGES: creates two constraints (LE and GE)
+				double r = rangeVal;
+				double bLow, bHigh;
+				if (rt.equals("L")) {
+					bHigh = bValue;
+					bLow = bValue - Math.abs(r);
+				} else if (rt.equals("G")) {
+					bLow = bValue;
+					bHigh = bValue + Math.abs(r);
+				} else { // EQ
+					if (r >= 0) {
+						bLow = bValue;
+						bHigh = bValue + r;
+					} else {
+						bLow = bValue + r;
+						bHigh = bValue;
+					}
+				}
+
+				// First constraint: LE with bHigh
+				InternalConstraint consLE = new InternalConstraint(N);
+				consLE.setName(rowName + "_UP");
+				consLE.setType(InternalConstraint.TYPE_CONSTR.LE);
+				consLE.setBi(bHigh);
+				if (rowCoeffs != null) {
+					for (Map.Entry<String, Double> e : rowCoeffs.entrySet()) {
+						Integer idx = varIndex.get(e.getKey());
+						if (idx != null) consLE.setAij(idx, e.getValue());
+					}
+				}
+				lp.addConstraint(consLE);
+
+				// Second constraint: GE with bLow
+				InternalConstraint consGE = new InternalConstraint(N);
+				consGE.setName(rowName + "_LOW");
+				consGE.setType(InternalConstraint.TYPE_CONSTR.GE);
+				consGE.setBi(bLow);
+				if (rowCoeffs != null) {
+					for (Map.Entry<String, Double> e : rowCoeffs.entrySet()) {
+						Integer idx = varIndex.get(e.getKey());
+						if (idx != null) consGE.setAij(idx, e.getValue());
+					}
+				}
+				lp.addConstraint(consGE);
+			} else {
+				InternalConstraint constraint = new InternalConstraint(N);
+				constraint.setName(rowName);
+				constraint.setType(consType);
+				constraint.setBi(bValue);
+				if (rowCoeffs != null) {
+					for (Map.Entry<String, Double> e : rowCoeffs.entrySet()) {
+						Integer idx = varIndex.get(e.getKey());
+						if (idx != null) constraint.setAij(idx, e.getValue());
+					}
+				}
+				lp.addConstraint(constraint);
+			}
+		}
+
+		// Set bounds and variable types
+		HashMap<String, Double> upperBounds = mps.getUpperBounds();
+		HashMap<String, Double> lowerBounds = mps.getLowerBounds();
+		HashSet<String> integerVars = mps.getIntegerVars();
+		HashSet<String> binaryVars = mps.getBinaryVars();
+		HashSet<String> semicontVars = mps.getSemicontVars();
+		HashSet<String> freeVars = mps.getFreeVars();
+		HashSet<String> minusInfVars = mps.getMinusInfVars();
+
+		for (Map.Entry<String, Integer> entry : varIndex.entrySet()) {
+			String varName = entry.getKey();
+			int idx = entry.getValue();
+			Var xj = lp.getVar(idx);
+
+			// Check conflicting variable type definitions
+			if (binaryVars.contains(varName) && integerVars.contains(varName)) {
+				throw new LPException(RB.format("it.ssc.pl.milp.CreateMilpProblem.msg9", varName));
+			}
+
+			if (binaryVars.contains(varName)) {
+				xj.setType(Variable.TYPE_VAR.BINARY);
+			} else if (integerVars.contains(varName)) {
+				xj.setType(Variable.TYPE_VAR.INTEGER);
+			}
+
+			if (semicontVars.contains(varName)) {
+				if (xj.getType() == Variable.TYPE_VAR.BINARY) {
+					throw new LPException(RB.format("it.ssc.pl.milp.CreateMilpProblem.msg11", varName));
+				}
+				xj.setSemicon(true);
+			}
+
+			// Apply bounds
+			if (freeVars.contains(varName)) {
+				xj.setLower(Double.NEGATIVE_INFINITY);
+				xj.setUpper(Double.POSITIVE_INFINITY);
+			} else if (minusInfVars.contains(varName)) {
+				xj.setLower(Double.NEGATIVE_INFINITY);
+				Double ub = upperBounds.get(varName);
+				if (ub != null) xj.setUpper(ub);
+			} else {
+				Double ub = upperBounds.get(varName);
+				Double lb = lowerBounds.get(varName);
+				if (ub != null) xj.setUpper(ub);
+				if (lb != null) xj.setLower(lb);
+			}
+		}
+
+		lp.configureFree();
+		return lp;
 	}
 }

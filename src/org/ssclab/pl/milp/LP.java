@@ -153,7 +153,47 @@ public final class LP /*implements FormatTypeInput*/ {
 		//memorizza su disco la matrice A
 		amatrix=new A_DataMatrix(vectors_pl.A,path_work);
 	}
-	
+
+
+	/**
+	 * Constructor for use with the problem statement in MPS format stored in a String.
+	 *
+	 * @param mps_input The string containing the LP/MILP problem in MPS format
+	 * @param format    Must be FormatType.MPS
+	 * @throws Exception An exception is thrown if the problem is not correctly formulated
+	 */
+	public LP(String mps_input, FormatType format) throws Exception {
+		if (format != FormatType.MPS) throw new LPException("FormatType must be MPS for this constructor");
+		this.session = Context.createNewSession();
+		PLProblem pl_original = CreatePLProblem.createFromMPS(mps_input, isMilp);
+		this.target = pl_original.getTarget_fo();
+		persistencePl = new PersistensePLProblem(pl_original, session.getFactoryLibraries().getLibraryWork().getAbsolutePath());
+		String path_work = session.getFactoryLibraries().getLibraryWork().getAbsolutePath();
+		vectors_pl = pl_original.standardize();
+		amatrix = new A_DataMatrix(vectors_pl.A, path_work);
+	}
+
+	/**
+	 * Constructor for use with the problem statement in MPS format stored in a file.
+	 *
+	 * @param path   The path to the MPS file
+	 * @param format Must be FormatType.MPS
+	 * @throws Exception An exception is thrown if the problem is not correctly formulated
+	 */
+	public LP(Path path, FormatType format) throws Exception {
+		if (format != FormatType.MPS) throw new LPException("FormatType must be MPS for this constructor");
+		this.session = Context.createNewSession();
+		PLProblem pl_original;
+		try (BufferedReader br = Files.newBufferedReader(path)) {
+			pl_original = CreatePLProblem.createFromMPS(br, isMilp);
+		}
+		this.target = pl_original.getTarget_fo();
+		persistencePl = new PersistensePLProblem(pl_original, session.getFactoryLibraries().getLibraryWork().getAbsolutePath());
+		String path_work = session.getFactoryLibraries().getLibraryWork().getAbsolutePath();
+		vectors_pl = pl_original.standardize();
+		amatrix = new A_DataMatrix(vectors_pl.A, path_work);
+	}
+
 	
 	
 	
