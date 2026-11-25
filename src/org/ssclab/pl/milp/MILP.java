@@ -507,7 +507,7 @@ public final class MILP  {
 
 									milp.setIntegerIfOptimal();
 									lb.value= milp.getOptimumValue();
-									System.out.println("LB_VALUE:"+lb.value);
+									//System.out.println("LB_VALUE:"+lb.value);
 									lb.milp=milp;
 									type_solution=SolutionType.OPTIMUM; 
 									//se devo cercare solo una soluzione ammissibile , ma non ottima

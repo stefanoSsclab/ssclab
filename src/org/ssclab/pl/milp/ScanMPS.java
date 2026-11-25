@@ -3,10 +3,13 @@ package org.ssclab.pl.milp;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.StringReader;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.logging.Level;
@@ -69,6 +72,25 @@ final class ScanMPS {
 	private HashSet<String> binaryVars = new HashSet<>();
 	private HashSet<String> semicontVars = new HashSet<>();
 	private HashSet<String> intorgVars = new HashSet<>(); // vars defined inside INTORG block
+
+	// SOS groups
+	private ArrayList<SosGroup> sosGroups = new ArrayList<>();
+	private Set<String> declaredSosVars = new HashSet<>();
+	private String currentSosType = null; // "S1" or "S2"
+	private String currentSosSetName = null;
+	private java.util.List<SosMember> currentSosMembers = new java.util.ArrayList<>();
+
+	private static class SosMember {
+		String varName;
+		double weight;
+		int lineNum;
+
+		SosMember(String varName, double weight, int lineNum) {
+			this.varName = varName;
+			this.weight = weight;
+			this.lineNum = lineNum;
+		}
+	}
 
 	private boolean isMilp = false;
 
@@ -133,8 +155,12 @@ final class ScanMPS {
 					if (keyword.equals("COLUMNS") && !rowsSectionFound) {
 						throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg2", lineNumber));
 					}
-					if ((keyword.equals("RHS") || keyword.equals("RANGES") || keyword.equals("BOUNDS")) && !columnsSectionFound) {
+					if ((keyword.equals("RHS") || keyword.equals("RANGES") || keyword.equals("BOUNDS") || keyword.equals("SOS")) && !columnsSectionFound) {
 						throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg16", keyword, lineNumber));
+					}
+
+					if (currentSection.equals("SOS")) {
+						finalizeCurrentSosGroup(lineNumber);
 					}
 
 					currentSection = keyword;
@@ -158,7 +184,7 @@ final class ScanMPS {
 					} else if (keyword.equals("ENDATA")) {
 						endataFound = true;
 					} else if (keyword.equals("SOS")) {
-						logger.log(Level.WARNING, "MPS section SOS skipped at line " + lineNumber);
+						this.isMilp = true;
 					}
 					continue;
 				}
@@ -200,7 +226,7 @@ final class ScanMPS {
 						parseBoundsLine(trimmed, lineNumber);
 						break;
 					case "SOS":
-						// Skipped
+						parseSosLine(trimmed, lineNumber);
 						break;
 					default:
 						throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNumber, line));
@@ -213,6 +239,12 @@ final class ScanMPS {
 		}
 
 		// Strict validation of file completion
+		if (currentSection.equals("SOS")) {
+			finalizeCurrentSosGroup(lineNumber);
+		}
+		if (visitedSections.contains("SOS") && sosGroups.isEmpty()) {
+			throw new LPException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg13"));
+		}
 		if (!endataFound) {
 			throw new LPException(RB.getString("org.ssclab.pl.milp.mps.msg14"));
 		}
@@ -528,6 +560,135 @@ final class ScanMPS {
 		}
 	}
 
+	private void parseSosLine(String line, int lineNumber) throws LPException {
+		String trimmed = line.trim();
+		if (trimmed.isEmpty()) return;
+
+		String[] tokens = trimmed.split("\\s+");
+		String t0 = tokens[0].toUpperCase();
+
+		// Check if this is a set declaration line: e.g. "S1 setname", "S2 setname", "SOS1 setname", "SOS2 setname"
+		// Or "setname S1", "setname S2"
+		boolean isSetHeader = false;
+		String detectedType = null;
+		String detectedName = null;
+
+		if (t0.equals("S1") || t0.equals("SOS1") || t0.equals("S2") || t0.equals("SOS2")) {
+			isSetHeader = true;
+			detectedType = t0.contains("2") ? "S2" : "S1";
+			detectedName = tokens.length > 1 ? tokens[1] : ("SOS_" + (sosGroups.size() + 1));
+		} else if (tokens.length >= 2 && (tokens[1].equalsIgnoreCase("S1") || tokens[1].equalsIgnoreCase("SOS1") ||
+				tokens[1].equalsIgnoreCase("S2") || tokens[1].equalsIgnoreCase("SOS2"))) {
+			isSetHeader = true;
+			detectedType = tokens[1].toUpperCase().contains("2") ? "S2" : "S1";
+			detectedName = tokens[0];
+		}
+
+		if (isSetHeader) {
+			finalizeCurrentSosGroup(lineNumber);
+			this.currentSosType = detectedType;
+			this.currentSosSetName = detectedName;
+			this.currentSosMembers.clear();
+			return;
+		}
+
+		// Member line: must be inside an open set
+		if (this.currentSosType == null) {
+			throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg18", lineNumber));
+		}
+
+		int i = 0;
+		while (i < tokens.length) {
+			String rawVarName = tokens[i];
+			String varName = null;
+			if (varIndex.containsKey(rawVarName)) {
+				varName = rawVarName;
+			} else if (varIndex.containsKey(rawVarName.toUpperCase())) {
+				varName = rawVarName.toUpperCase();
+			} else {
+				throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg15", rawVarName));
+			}
+
+			if (declaredSosVars.contains(varName)) {
+				throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14", varName));
+			}
+			for (SosMember m : currentSosMembers) {
+				if (m.varName.equals(varName)) {
+					throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14", varName));
+				}
+			}
+
+			double weight;
+			if (i + 1 < tokens.length && isNumeric(tokens[i + 1])) {
+				weight = parseDouble(tokens[i + 1], lineNumber);
+				i += 2;
+			} else {
+				weight = (double) (currentSosMembers.size() + 1);
+				i += 1;
+			}
+
+			currentSosMembers.add(new SosMember(varName, weight, lineNumber));
+		}
+	}
+
+	private void finalizeCurrentSosGroup(int lineNumber) throws LPException {
+		if (this.currentSosType == null) return;
+
+		if (this.currentSosType.equals("S1")) {
+			if (this.currentSosMembers.size() < 2) {
+				throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg19"));
+			}
+		} else if (this.currentSosType.equals("S2")) {
+			if (this.currentSosMembers.size() < 3) {
+				throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg20"));
+			}
+		}
+
+		// Sort members by weight ascending (stable sort)
+		this.currentSosMembers.sort(new java.util.Comparator<SosMember>() {
+			@Override
+			public int compare(SosMember m1, SosMember m2) {
+				return Double.compare(m1.weight, m2.weight);
+			}
+		});
+
+		// Determine group type
+		boolean allBinary = true;
+		boolean allInteger = true;
+		for (SosMember m : this.currentSosMembers) {
+			boolean isBin = binaryVars.contains(m.varName) ||
+				(intorgVars.contains(m.varName) && !integerVars.contains(m.varName) && !upperBounds.containsKey(m.varName) && !lowerBounds.containsKey(m.varName));
+			boolean isInt = integerVars.contains(m.varName) || isBin;
+			if (!isBin) allBinary = false;
+			if (!isInt) allInteger = false;
+		}
+
+		SosGroup.TYPE_SOS_GROUP typeGroup;
+		if (this.currentSosType.equals("S1")) {
+			if (allBinary) typeGroup = SosGroup.TYPE_SOS_GROUP.SOS1_BIN;
+			else if (allInteger) typeGroup = SosGroup.TYPE_SOS_GROUP.SOS1_INT;
+			else typeGroup = SosGroup.TYPE_SOS_GROUP.SOS1;
+		} else {
+			if (allBinary) typeGroup = SosGroup.TYPE_SOS_GROUP.SOS2_BIN;
+			else if (allInteger) typeGroup = SosGroup.TYPE_SOS_GROUP.SOS2_INT;
+			else typeGroup = SosGroup.TYPE_SOS_GROUP.SOS2;
+		}
+
+		SosGroup group = new SosGroup(typeGroup);
+		for (SosMember m : this.currentSosMembers) {
+			Integer vIdx = varIndex.get(m.varName);
+			group.addVar(m.varName, vIdx);
+			declaredSosVars.add(m.varName);
+		}
+
+		this.sosGroups.add(group);
+		this.isMilp = true;
+
+		this.currentSosType = null;
+		this.currentSosSetName = null;
+		this.currentSosMembers.clear();
+	}
+
 	private double parseDouble(String s, int lineNum) throws LPException {
 		try {
 			String cleaned = s.trim().replace('D', 'E').replace('d', 'e');
@@ -629,7 +790,11 @@ final class ScanMPS {
 		return semicontVars;
 	}
 
+	public ArrayList<SosGroup> getSosGroups() {
+		return sosGroups;
+	}
+
 	public boolean isMilpProblem() {
-		return isMilp;
+		return isMilp || (sosGroups != null && !sosGroups.isEmpty());
 	}
 }

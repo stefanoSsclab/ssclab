@@ -907,6 +907,11 @@ import org.ssclab.pl.milp.Variable.TYPE_VAR;
 			}
 		}
 
+		ArrayList<SosGroup> sosGroups = mps.getSosGroups();
+		if (sosGroups != null && !sosGroups.isEmpty()) {
+			lp.setSosGroup(sosGroups);
+		}
+
 		lp.configureFree();
 		return lp;
 	}
