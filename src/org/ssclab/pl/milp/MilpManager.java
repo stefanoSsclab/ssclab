@@ -28,9 +28,15 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 	private volatile static int static_counter=1; 
 	private int id;
 	private PLProblem pl_current;
-	private static PLProblem pl_original_zero;
+	private PLProblem pl_original_zero;
 	private int num_iteration;
 	private final boolean isMilp=true;
+	private int depth = 0;  // profondita' del nodo nell'albero B&B (0 = radice)
+	private PseudoCostTracker pseudoCosts;
+	private int branchVarIndex = -1;
+	private VERSUS_SEPARATION branchVersus = null;
+	private double branchFrac = 0.0;
+	private double parentOptimum = Double.NaN;
 	private Epsilons epsilons;
 	private SolutionImpl solution_pl;
 	private SolutionType solutionType;
@@ -284,7 +290,9 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 		}
 	 
 	 MilpManager getCloneBySeparationInteger(int index_var,VERSUS_SEPARATION versus) throws CloneNotSupportedException, LPException {
-		double value=this.solution_pl.getVariables()[index_var].getValue();
+		double rawValue=this.solution_pl.getVariables()[index_var].getValue();
+		double frac=rawValue - Math.floor(rawValue);
+		double value=rawValue;
 		MilpManager clone_separation=clone();
 		Var varc= clone_separation.pl_current.getVariables()[index_var];
 		double upper=varc.getUpper();
@@ -313,6 +321,10 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 		}
 		//clone_separation.pl_current.addConstraint(constraint);
 		varc.configureFree();
+		clone_separation.branchVarIndex = index_var;
+		clone_separation.branchVersus = versus;
+		clone_separation.branchFrac = (versus == VERSUS_SEPARATION.MINOR) ? frac : (1.0 - frac);
+		clone_separation.parentOptimum = this.getOptimumValue();
 		return clone_separation;
 	 }
 	 
@@ -369,18 +381,30 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 	}
 	
 	private int getIndexVarToBeInteger() {
-		int index =0;
-		Var[] variables= this.solution_pl.getVariables();
-		for(Var variable:variables) {
-			if(variable.getType()== TYPE_VAR.BINARY || variable.getType()== TYPE_VAR.INTEGER ) {
-				double value=variable.getValue();
-				if(!isInteger(value)) {
-					return index;
+		// Pseudo-cost branching con fallback a Most Infeasible First (MIF) pesato con |c_j|.
+		int bestIndex = -1;
+		double bestScore = -1.0;
+		int index = 0;
+		Var[] variables = this.solution_pl.getVariables();
+		ObjectiveFunctionImpl fo = this.pl_current.getObjFunction();
+		for (Var variable : variables) {
+			if (variable.getType() == TYPE_VAR.BINARY || variable.getType() == TYPE_VAR.INTEGER) {
+				double value = variable.getValue();
+				if (!isInteger(value)) {
+					double frac = value - Math.floor(value);
+					double absCj = Math.abs(fo.getCj(index));
+					double score = (pseudoCosts != null)
+							? pseudoCosts.score(index, frac, absCj)
+							: Math.min(frac, 1.0 - frac) * (1.0 + absCj);
+					if (score > bestScore) {
+						bestScore = score;
+						bestIndex = index;
+					}
 				}
 			}
 			index++;
 		}
-		return -1;
+		return bestIndex;
 	}
 	
 	public  boolean isProblemSemiContinusAmmisible()  {
@@ -437,6 +461,28 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 	public int  getId() {
 		return id;
 	}
+
+	public int getDepth() {
+		return depth;
+	}
+
+	int getNumVariables() {
+		return this.pl_current.getVariables().length;
+	}
+
+	void setPseudoCostTracker(PseudoCostTracker tracker) {
+		this.pseudoCosts = tracker;
+	}
+
+	void recordPseudoCost(TARGET_FO target) {
+		if (pseudoCosts != null && branchVarIndex >= 0 && !Double.isNaN(parentOptimum)) {
+			double childOpt = this.getOptimumValue();
+			double degradation = (target == TARGET_FO.MAX)
+					? (parentOptimum - childOpt)
+					: (childOpt - parentOptimum);
+			pseudoCosts.record(branchVarIndex, branchVersus, branchFrac, degradation);
+		}
+	}
 	
 	private static synchronized  int createId() {
 		return static_counter++;
@@ -451,6 +497,11 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 			milp_clone.solution_pl=null;
 			milp_clone.solutionType=null;
 			milp_clone.id=MilpManager.createId();
+			milp_clone.depth = this.depth + 1;  // figlio un livello piu' profondo
+			milp_clone.branchVarIndex = -1;
+			milp_clone.branchVersus = null;
+			milp_clone.branchFrac = 0.0;
+			milp_clone.parentOptimum = Double.NaN;
 		} 
 		catch (CloneNotSupportedException e) {
 			logger.log(Level.SEVERE,"Clonazione it.ssc.pl.milp.ManagerMILP",e);

@@ -4,7 +4,7 @@
 	<modelVersion>4.0.0</modelVersion>
 	<groupId>org.ssclab</groupId> 
 	<artifactId>SSC-LP</artifactId> 
-	<version>4.8.0</version>
+	<version>4.8.1</version>
 	<name>SSC LP Solver</name>
 	<description>Library for linear programming</description>
 	<url>https://www.ssclab.org/</url>
@@ -21,19 +21,6 @@
 			<groupId>net.objecthunter</groupId>
 			<artifactId>exp4j</artifactId>
 			<version>0.4.8</version> <!-- Ultima versione disponibile -->
-			<scope>compile</scope>
-			<exclusions>
-				<!-- Escludiamo librerie di test o non necessarie -->
-				<exclusion>
-					<groupId>junit</groupId>
-					<artifactId>junit</artifactId>
-				</exclusion>
-				 <exclusion>
-		            <groupId>ch.qos.logback</groupId>
-		            <artifactId>logback-classic</artifactId>
-		        </exclusion>
-
-			</exclusions>
 		</dependency>
 	</dependencies>
 
@@ -83,6 +70,7 @@
 			</resource>
 		</resources>
 		<plugins>
+			<!--
 			<plugin>
 				<artifactId>maven-compiler-plugin</artifactId>
 				<version>3.8.1</version>
@@ -91,18 +79,32 @@
 						<arg>-Xlint:unchecked</arg>
 					</compilerArgs>
 					<excludes> 
-				
 						<exclude>xample/**</exclude>
 						<exclude>xdemo/**</exclude>
 						<exclude>test/**</exclude>
-						<!-- 
- 					-->
 					</excludes>
 					<source>10</source>
 					<target>10</target>
 				</configuration>
 			</plugin>
-
+			-->
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-compiler-plugin</artifactId>
+				<version>3.8.1</version>
+				<configuration>
+					<release>10</release>
+					<compilerArgs>
+						<arg>-Xlint:unchecked</arg>
+					</compilerArgs>
+					<excludes>
+						<exclude>xample/**</exclude>
+						<exclude>xdemo/**</exclude>
+						<exclude>test/**</exclude>
+					</excludes>
+				</configuration>
+			</plugin>
+			
 			<plugin>
 				<groupId>org.apache.maven.plugins</groupId>
 				<artifactId>maven-source-plugin</artifactId>
@@ -152,8 +154,6 @@
 				</executions>
 			</plugin>
 
-
-	
 			<plugin>
 				<groupId>org.apache.maven.plugins</groupId>
 				<artifactId>maven-gpg-plugin</artifactId>
@@ -175,11 +175,10 @@
 					</execution>
 				</executions>
 			</plugin>
-			
 
-
-    
-			 <plugin>
+			<!--
+			-->
+			<plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>
                 <version>3.4.1</version>
@@ -202,8 +201,7 @@
                     </execution>
                 </executions>
             </plugin>
-			 <!--
-            -->
+
 
 			<!--
 			<plugin>
@@ -211,9 +209,9 @@
 				<artifactId>spotbugs-maven-plugin</artifactId>
 				<version>4.8.6.6</version>
 			</plugin>
-			
+			-->
 
-	
+			<!--
 			<plugin>
 				<groupId>org.sonatype.central</groupId>
 				<artifactId>central-publishing-maven-plugin</artifactId>
@@ -226,8 +224,8 @@
 				</configuration>
 			</plugin>
 
-	 -->	
 		
+		 -->
 	
 
 		</plugins>

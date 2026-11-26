@@ -875,7 +875,8 @@ import org.ssclab.pl.milp.Variable.TYPE_VAR;
 
 			// Check conflicting variable type definitions
 			if (binaryVars.contains(varName) && integerVars.contains(varName)) {
-				throw new LPException(RB.format("it.ssc.pl.milp.CreateMilpProblem.msg9", varName));
+				//throw new LPException(RB.format("it.ssc.pl.milp.CreateMilpProblem.msg9", varName));
+				//logger.log(SscLevel.WARNING,RB.format("it.ssc.pl.milp.CreateMilpProblem.msg9", varName));
 			}
 
 			if (binaryVars.contains(varName)) {

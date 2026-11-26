@@ -13,8 +13,22 @@ import org.ssclab.pl.milp.util.MILPThreadsNumber;
 
 	public TreeV3(TARGET_FO target) {
 		this.target=target;
-		if (target==TARGET_FO.MAX) queue = new PriorityQueue<MilpManager>((e,o) ->  e.compareTo(o));
-		else                       queue = new PriorityQueue<MilpManager>((e,o) ->  -e.compareTo(o));
+		// Strategia Best-First con tie-breaking per profondita':
+		// a parita' di bound, si preferisce il nodo piu' profondo (Best-First + Depth bias).
+		if (target==TARGET_FO.MAX) {
+			queue = new PriorityQueue<MilpManager>((e, o) -> {
+				int cmp = e.compareTo(o);
+				if (cmp != 0) return cmp;
+				return Integer.compare(o.getDepth(), e.getDepth()); // piu' profondo prima
+			});
+		}
+		else {
+			queue = new PriorityQueue<MilpManager>((e, o) -> {
+				int cmp = -e.compareTo(o);
+				if (cmp != 0) return cmp;
+				return Integer.compare(o.getDepth(), e.getDepth()); // piu' profondo prima
+			});
+		}
 	}
 	
 	public MilpManager getMilpBestUP() { 

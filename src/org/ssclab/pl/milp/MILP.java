@@ -427,6 +427,7 @@ public final class MILP  {
 		//lo chiamo dopo resolve perche' il target lo recupera dal milp_zero, che e' valorizzato dopo il resolve
 		TARGET_FO target=milp_initiale.getTargetFoOriginal();
 		TreeV3 tree=new TreeV3(target);
+		milp_initiale.setPseudoCostTracker(new PseudoCostTracker(milp_initiale.getNumVariables()));
 		
 		if(target==TARGET_FO.MAX)  lb.value=Double.NEGATIVE_INFINITY;    //per il max 
 		if(target==TARGET_FO.MIN)  lb.value=Double.POSITIVE_INFINITY;    //per il min 
@@ -496,32 +497,42 @@ public final class MILP  {
 					}
 					//RISULTATO
 					//dopo esecuzione si valuta risultato
+					boolean incumbentUpdated = false;
 					for(MilpManager milp:listMangerMilpToRun) {
 						if(milp.getSolutionType()==SolutionType.OPTIMUM) {
+				            milp.recordPseudoCost(target);
 							//System.out.println("VALUE:"+milp.getOptimumValue());
-											
+
+							// Potatura anticipata (eager pruning): se il bound del nodo e' gia' peggiore
+							// o uguale all'incumbent corrente, il nodo viene scartato senza aggiungerlo all'albero.
+							boolean boundValido = (target==TARGET_FO.MAX && milp.getOptimumValue() > lb.value)
+							                   || (target==TARGET_FO.MIN && milp.getOptimumValue() < lb.value);
+							if (!boundValido) {
+								num_simplex_resolved+=1;
+								continue;
+							}
+
 							if(milp.isSolutionIntegerAmmisible() && milp.isProblemSemiContinusAmmisible() && !milp.existGroupsSos()) {
 								//System.out.println("intera:"+milp.getOptimumValue());
-								if(  (target==TARGET_FO.MAX && lb.value < milp.getOptimumValue())     //max 
-								  || (target==TARGET_FO.MIN && lb.value > milp.getOptimumValue())) {  //questo vale per il min
-
-									milp.setIntegerIfOptimal();
-									lb.value= milp.getOptimumValue();
-									//System.out.println("LB_VALUE:"+lb.value);
-									lb.milp=milp;
-									type_solution=SolutionType.OPTIMUM; 
-									//se devo cercare solo una soluzione ammissibile , ma non ottima
-									if(isJustTakeFeasibleSolution) {
-										type_solution=SolutionType.FEASIBLE;
-										break b;
-									}
+								// boundValido garantisce gia' che lb.value < getOptimumValue() (MAX) o > (MIN)
+								milp.setIntegerIfOptimal();
+								lb.value= milp.getOptimumValue();
+								//System.out.println("LB_VALUE:"+lb.value);
+								lb.milp=milp;
+								type_solution=SolutionType.OPTIMUM; 
+								incumbentUpdated = true;
+								//se devo cercare solo una soluzione ammissibile , ma non ottima
+								if(isJustTakeFeasibleSolution) {
+									type_solution=SolutionType.FEASIBLE;
+									break b;
 								}
 							}
 							else tree.addNode(milp);
 						}
 						num_simplex_resolved+=1;	
 					}
-					tree.deleteNodeWhitUPnotValide(lb.value); 
+					// Scansione O(N) dell'albero solo se l'incumbent e' effettivamente migliorato in questa iterazione
+					if(incumbentUpdated) tree.deleteNodeWhitUPnotValide(lb.value); 
 				}
 
 				if(num_simplex_resolved >= num_max_simplex) { 
