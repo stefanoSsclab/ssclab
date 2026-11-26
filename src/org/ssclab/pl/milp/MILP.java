@@ -527,7 +527,16 @@ public final class MILP  {
 				if(num_simplex_resolved >= num_max_simplex) { 
 					logger.log(SscLevel.WARNING,RB.format("it.ssc.pl.milp.MILP.msg8")+num_max_simplex);
 					logger.log(SscLevel.NOTE,RB.format("it.ssc.pl.milp.MILP.msg9"));
-					return SolutionType.MAX_NUM_SIMPLEX;
+					
+					//PARTE AGGIUNTA IL 25/1/26 PER GESTIRE META.PUT(() MANCANTI
+					long end=System.currentTimeMillis();
+					logger.log(SscLevel.TIME,RB.format("it.ssc.pl.milp.MILP.msg2",RB.getHhMmSsMmm((end-start))));
+					meta.put("optimizationDuration", RB.getHhMmSsMmm((end-start)));
+					logger.log(SscLevel.INFO,RB.getString("it.ssc.pl.milp.MILP.msg3")+num_simplex_resolved);
+					meta.put("numberOfSimplices", num_simplex_resolved);
+					//fine AGGIUNTA IL 25/1/26 
+					type_solution=SolutionType.MAX_NUM_SIMPLEX;
+					return type_solution;
 				}
 			}
 		}

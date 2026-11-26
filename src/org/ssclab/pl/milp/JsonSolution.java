@@ -149,9 +149,9 @@ public class JsonSolution {
 		case OPTIMUM:
 			return "optimal";
 		case MAX_ITERATIUM:
-			return "max iterations";
+			return "max_iterations";
 		case MAX_NUM_SIMPLEX:
-			return "max Simplexes";
+			return "max_iterations_B&B";
 		/*case PHASE_ONE_GT_EPS:
 			return "Phase one: |z| > epsilon. Adjust epsilon";*/
 			
