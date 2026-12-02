@@ -193,9 +193,15 @@ public final class LP /*implements FormatTypeInput*/ {
 		vectors_pl = pl_original.standardize();
 		amatrix = new A_DataMatrix(vectors_pl.A, path_work);
 	}
+	
+	
+	private static String joinOrThrow(ArrayList<String> text) throws LPException {
+	    if (text == null || text.isEmpty()) {
+	        throw new LPException(RB.getString("it.ssc.pl.milp.LP.msg12"));
+	    }
+	    return String.join(System.lineSeparator(), text);
+	}
 
-	
-	
 	
 	/**
 	 * Constructor for use with the problem statement in text format stored in an ArrayList.
@@ -205,50 +211,7 @@ public final class LP /*implements FormatTypeInput*/ {
 	* @throws Exception An exception is thrown if the problem is not correctly formulated
 	*/
 	public LP(ArrayList<String> text) throws Exception  { 
-		if(text==null || text.isEmpty()) throw new LPException(RB.getString("it.ssc.pl.milp.LP.msg12"));
-		this.session=Context.createNewSession();
-		//verifica che la sintassi sia giusta del formato testo
-		//e ritorna la funzione obiettivo come stringa
-		String line_fo=new CheckSintaxText(text).getLineFO();
-		
-		ArrayList<String> list_var=new ScanVarFromText(text).getListNomiVar();
-		//for(String namev:list_var) System.out.println("name_ord :"+namev);
-		ScanFoFromLine fo_from_string=new ScanFoFromLine(line_fo,list_var);
-		LinearObjectiveFunction fo=fo_from_string.getFOFunction();
-		ScanConstraintFromLine scan_const=new ScanConstraintFromLine(text,list_var);
-		ArrayList<InternalConstraint> list_constraints=scan_const.getConstraints();
-		PLProblem pl_original=CreatePLProblem.create(fo,list_constraints,list_var,scan_const.getArraysProblem(),isMilp);
-		
-		this.target=pl_original.getTarget_fo();
-		//memorizza nella work il pl_original come oggetto prima di essere standardizzato. 
-		//pl original , non e' memorizzato in LP , una volta terminato questo metodo, 
-		//ogni riferimento e' perso. 
-		//Questo oggetto non contiene i vincoli aggiuntivi degli upper/lower e le slacks, 
-		//ne nessuna standardizzazione  
-		persistencePl=new PersistensePLProblem(pl_original,session.getFactoryLibraries().getLibraryWork().getAbsolutePath());
-		
-		//createStandartProblem(pl_original); 
-		String path_work=session.getFactoryLibraries().getLibraryWork().getAbsolutePath();
-		
-		/*
-		 * Nella fase di standardizzazione : 
-		 * 
-		 * a) Cambio segno alla funzione obiettivo se essa e MIN - > MAX e Cj = -Cj
-		 * b) Essettuo traslazione del vincolo esistente  aggiornando bi, se esiste 
-		 *    una o piu' variabili con lower != 0 o da -inf.
-		 * c) Aggiungo nuovo vincolo nel caso esista un lower (Xj <= upper - appo_lower )  
-		 * d) Rende tutti i termini noti b positivi , cambiando segno a tutta la riga
-		 * 
-		 * e) Calcola il nuovo valore new_dimension che sara' poi la dimensione delle colonne di A 
-		 *    (la nuova matrice standard)
-		 * f) Crea la nuova matrice A aggiungendo anche le variabili libere (x=y-z) e le slacks, 
-		 *    e i vettori C e B
-		 */
-		
-		vectors_pl=pl_original.standardize(); 
-		
-		//memorizza su disco la matrice A
-		amatrix=new A_DataMatrix(vectors_pl.A,path_work);
+		this(joinOrThrow(text));
 	}
 	
 	

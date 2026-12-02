@@ -135,6 +135,15 @@ public final class MILP  {
 		this.milp_initiale = new MilpManager(pl_original, this);
 		setAllEpsilon();
 	}
+	
+	
+	
+	private static String joinOrThrow(ArrayList<String> text) throws LPException {
+	    if (text == null || text.isEmpty()) {
+	        throw new LPException(RB.getString("it.ssc.pl.milp.LP.msg12"));
+	    }
+	    return String.join(System.lineSeparator(), text);
+	}
 
 
 	/**
@@ -145,17 +154,7 @@ public final class MILP  {
 	 * @throws Exception if the ArrayList is null or empty
 	 */
 	public MILP(ArrayList<String> inequality) throws Exception  { 
-		if(inequality==null || inequality.isEmpty()) throw new LPException(RB.getString("it.ssc.pl.milp.LP.msg12"));
-		
-	    String line_fo=new CheckSintaxText(inequality).getLineFO();
-		ArrayList<String> list_var=new ScanVarFromText(inequality).getListNomiVar();
-		//for(String namev:list_var) System.out.println("name_ord :"+namev);
-		ScanFoFromLine fo_from_string=new ScanFoFromLine(line_fo,list_var);
-		LinearObjectiveFunction fo=fo_from_string.getFOFunction();
-		ScanConstraintFromLine scan_const=new ScanConstraintFromLine(inequality,list_var);
-		ArrayList<InternalConstraint> list_constraints=scan_const.getConstraints();
-		this.milp_initiale = new MilpManager(fo,list_constraints,list_var,scan_const.getArraysProblem(),this);
-		setAllEpsilon();
+		this(joinOrThrow(inequality));
 	}
 	
 	
@@ -179,11 +178,11 @@ public final class MILP  {
 		    String line_fo=new CheckSintaxText(br).getLineFO();
 		    br.close();
 		    br=Files.newBufferedReader(path);
-		    br=splitterBounds(br);
+		    br=splitterBoundsAndDouble(br);
 			list_var=new ScanVarFromText(br).getListNomiVar();
 			br.close();
 			br=Files.newBufferedReader(path);
-			br=splitterBounds(br);
+			br=splitterBoundsAndDouble(br);
 			//for(String namev:list_var) System.out.println("name_ord :"+namev);
 			ScanFoFromLine fo_from_string=new ScanFoFromLine(line_fo,list_var);
 			fo=fo_from_string.getFOFunction();

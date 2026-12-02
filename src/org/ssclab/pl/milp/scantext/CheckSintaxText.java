@@ -26,9 +26,9 @@ public class CheckSintaxText {
 	
 	
 	//parte per identificare token dei vincoli completi, con associata variabile con []
-	Pattern pattern_cons5 = Pattern.compile("(([+-]?)\\s*\\[([^\\[\\]]+?)\\])\\s*(\\p{Alpha}+\\w*)\\s*",Pattern.CASE_INSENSITIVE);
+	Pattern pattern_cons5 = Pattern.compile("(([+-])\\s*\\[([^\\[\\]]+?)\\])\\s*(\\p{Alpha}+\\w*)\\s*",Pattern.CASE_INSENSITIVE);
 	//parte per identificare token dei vincoli completi, quelli costituiti da soli numeri con []
-	Pattern pattern_cons6 = Pattern.compile("(([+-]?)\\s*\\[([^\\[\\]]+?)\\])\\s*",Pattern.CASE_INSENSITIVE);
+	Pattern pattern_cons6 = Pattern.compile("(([+-])\\s*\\[([^\\[\\]]+?)\\])\\s*",Pattern.CASE_INSENSITIVE);
 	
 	
 	String line_fo="";
@@ -65,19 +65,13 @@ public class CheckSintaxText {
 			//System.out.println("BBBBBBBBBB:"+line);
 		}
 		
-		// per identificare vincoli completi ma con doppio limite u <= x1 + x2 <= l
-		else if (line.matches("\\s*(\\p{Alpha}+\\w*\\s*:)?(.+)(<\\s*=)(\\s*([+-]?)\\s*(((\\d+)(\\.)?(\\d*))|(\\[([^\\[\\]]+?)\\]))?\\s*((\\p{Alpha}+)(\\w*))\\s*){2,}(<\\s*=)(.+)")) {
-			//non sono presenti tutti i controlli, altri controlli li fa quando lo elabora
-			//System.out.println("entra qua:"+line);
-			//System.out.println("CCCCCCCCCCCC:"+line);
+		// per identificare vincoli completi ma con doppio limite (es. u <= expr <= l, c1 <= x <= t, t <= x <= c1, t <= x <= v)
+		else if (line.matches("\\s*(\\p{Alpha}+\\w*\\s*:)?(.+)(<\\s*=)(.+)(<\\s*=)(.+)")) {
 			checkSintassiConstraintDouble(line,'<');
 		}
 		
-		// per identificare vincoli completi ma con doppio limite u >= x1 + x2 >= l
-		else if (line.matches("\\s*(\\p{Alpha}+\\w*\\s*:)?(.+)(>\\s*=)(\\s*([+-]?)\\s*(((\\d+)(\\.)?(\\d*))|(\\[([^\\[\\]]+?)\\]))?\\s*((\\p{Alpha}+)(\\w*))\\s*){2,}(>\\s*=)(.+)")) {
-			//non sono presenti tutti i controlli, altri controlli li fa quando lo elabora
-			//System.out.println("entra qua2:"+line);
-			//System.out.println("DDDDDDDDD:"+line);
+		// per identificare vincoli completi ma con doppio limite (es. u >= expr >= l, c1 >= x >= t, t >= x >= c1, t >= x >= v)
+		else if (line.matches("\\s*(\\p{Alpha}+\\w*\\s*:)?(.+)(>\\s*=)(.+)(>\\s*=)(.+)")) {
 			checkSintassiConstraintDouble(line,'>');
 		}
 		

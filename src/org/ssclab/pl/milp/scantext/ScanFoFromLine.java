@@ -145,48 +145,45 @@ public class ScanFoFromLine {
 		
 		//tolgo la parte gia elaborata
 		String resto=fo_string.substring(end);
+        //System.out.println("RESTO:"+resto);
+		 
+		Pattern pattern7 = Pattern.compile("(([+-])\\s*(?:(\\d+\\.?\\d*)|\\[([^\\[\\]]+?)\\])?\\s*(\\p{Alpha}+\\w*)\\s*)",Pattern.CASE_INSENSITIVE);
+		Matcher matcher7 = pattern7.matcher(resto);
 
-		Pattern pattern2 =     Pattern.compile("(([+-])\\s*(\\d+\\.?\\d*)?\\s*(\\p{Alpha}+\\w*)\\s*)",Pattern.CASE_INSENSITIVE);
-		Matcher matcher2 = pattern2.matcher(resto);
-		Pattern pattern2_eva = Pattern.compile("(([+-])\\s*\\[([^\\[\\]]+?)\\]\\s*(\\p{Alpha}+\\w*)\\s*)",Pattern.CASE_INSENSITIVE);
-		Matcher matcher2_eva = pattern2_eva.matcher(resto);
-		boolean a;
-		double cj=0;
-		String nome_var=null;
-		while ((a=matcher2.find()) || matcher2_eva.find()  ) {
-			if(a) {
-				String segno_var=matcher2.group(2); 
-				if(segno_var==null) segno_var="+";
-	
-				String number_var=matcher2.group(3); 
-				if(number_var==null) number_var="1";
-				
-				cj=Double.parseDouble(segno_var+number_var);
-				nome_var=matcher2.group(4).toUpperCase(); 
-			}	
-			else {
-				String segno_var=matcher2_eva.group(2); 
-				if(segno_var==null) segno_var="+";
-	
-				String number_var=matcher2_eva.group(3); 
-				if(number_var==null) number_var="1";
-				try {
-					expression2 = new ExpressionBuilder(number_var).build();
-					cj = expression2.evaluate();
-				}
-				catch(Exception e) {
-					throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromLine.msg1")+" ["+number_var+"]");
-				}
-				if(segno_var.equals("-"))  cj=- cj;
-				
-				//System.out.println("dopo_var_fo:"+cj);
-				
-				//cj=Double.parseDouble(segno_var+number_var);
-				nome_var=matcher2_eva.group(4).toUpperCase(); 
-				//System.out.println("dopo_nomevar_fo:"+nome_var);
-			}
-			//if(list_nomi_var.contains(nome_var)) throw new LPException(RB.format("it.ssc.pl.milp.ScanLineFOFromString.msg2",nome_var));
-			
+		double cj = 0;
+		String nome_var = null;
+
+		while (matcher7.find()) {
+		    String segno_var = matcher7.group(2);
+		    if (segno_var == null) {
+		        segno_var = "+";
+		    }
+
+		    String numStr = matcher7.group(3);   // numero letterale (es. "2.5") o null
+		    String exprStr = matcher7.group(4);  // espressione tra [...] (es. "pow(2,3)") o null
+
+		    if (exprStr != null) {
+		        try {
+		            expression2 = new ExpressionBuilder(exprStr).build();
+		            cj = expression2.evaluate();
+		            if ("-".equals(segno_var)) {
+		                cj = -cj;
+		            }
+		        } catch (Exception e) {
+		            throw new ParseException(
+		                    RB.format("it.ssc.pl.milp.ScanConstraintFromLine.msg1") + " [" + exprStr + "]");
+		        }
+		    } 
+		    else {
+		        String number_var = (numStr != null) ? numStr : "1";
+		        cj = Double.parseDouble(segno_var + number_var);
+		    }
+
+		    nome_var = matcher7.group(5).toUpperCase();
+		    
+		    //System.out.println("NOME cj:"+cj);
+		    //System.out.println("NOME var:"+nome_var);
+		    
 			int index=list_var.indexOf(nome_var);
 			if(index==-1) throw new ParseException(RB.getString("org.ssclab.pl.milp.scantext.ScanFoFromLine.msg1")+" "+nome_var);
 			list_cj[index]=cj+list_cj[index];	

@@ -198,12 +198,13 @@ public class ScanConstraintFromLine {
 	private void scanIntSecBin(String line) throws LPException { 
 
 		int index=0;
-		if (line.toLowerCase().contains("int ")) {
+		line=line.trim();
+		if (line.toLowerCase().startsWith("int ")) {
 			//se ho trovato delle varaibil intere , memorizzo l'informazione nel caso mi trovi in ambito 
 			//non MILP, altrimenti Exception
 			arraysProb.isMilp=true;
 			
-			if(line.matches("\\s*(?i)(int)\\s+(?i)(all)\\s*")) {
+			if(line.matches("(?i)(int)\\s+(?i)(all)\\s*")) {
 				for(int j=0;j<arraysProb.array_int.length;j++) {
 					arraysProb.array_int[j]=1;
 				}
@@ -211,7 +212,7 @@ public class ScanConstraintFromLine {
 				return;
 			}
 			
-			String line2=line.replaceAll("\\s*(?i)(int)\\s+", "").trim();
+			String line2=line.replaceAll("(?i)(int)\\s+", "").trim();
 			//System.out.println("@@@@@@@@@@@@::"+line);
 			String[] tokens = line2.split("\\s*,\\s*");
 			if(tokens.length==0) throw new LPException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg8")+" "+line);
@@ -241,10 +242,10 @@ public class ScanConstraintFromLine {
 				}
 			}		 
 		} 
-		else if (line.toLowerCase().contains("bin ")) {
+		else if (line.toLowerCase().startsWith("bin ")) {
 			arraysProb.isMilp=true;
 			
-			if(line.matches("\\s*(?i)(bin)\\s+(?i)(all)\\s*")) {
+			if(line.matches("(?i)(bin)\\s+(?i)(all)\\s*")) {
 				for(int j=0;j<arraysProb.array_bin.length;j++) {
 					arraysProb.array_bin[j]=1;
 				}
@@ -252,7 +253,7 @@ public class ScanConstraintFromLine {
 				return;
 			}
 			
-			String line2=line.replaceAll("\\s*(?i)(bin)\\s+", "").trim();
+			String line2=line.replaceAll("(?i)(bin)\\s+", "").trim();
 			//System.out.println("@@@@@@@@@@@@::"+line);
 			String[] tokens = line2.split("\\s*,\\s*");
 			if(tokens.length==0) throw new LPException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg10")+" "+line);
@@ -281,9 +282,9 @@ public class ScanConstraintFromLine {
 				}	
 			}	
 		} 
-		else if (line.toLowerCase().contains("sec ")) {
+		else if (line.toLowerCase().startsWith("sec ")) {
 			arraysProb.isMilp=true;
-			if(line.matches("\\s*(?i)(sec)\\s+(?i)(all)\\s*")) {
+			if(line.matches("(?i)(sec)\\s+(?i)(all)\\s*")) {
 				for(int j=0;j<arraysProb.array_sec.length;j++) {
 					arraysProb.array_sec[j]=1;
 				}
@@ -291,7 +292,7 @@ public class ScanConstraintFromLine {
 				return;
 			}
 			
-			String line2=line.replaceAll("\\s*(?i)(sec)\\s+", "").trim();
+			String line2=line.replaceAll("(?i)(sec)\\s+", "").trim();
 			//System.out.println("@@@@@@@@@@@@::"+line);
 			String[] tokens = line2.split("\\s*,\\s*");
 			if(tokens.length==0) throw new LPException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg9")+" "+line);

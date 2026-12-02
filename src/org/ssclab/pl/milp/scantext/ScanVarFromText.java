@@ -156,6 +156,7 @@ public class ScanVarFromText {
 		if (upper.matches()) {
 			String nome_var=upper.group(8).toUpperCase();
 			if(nome_var.equals("BIN") || nome_var.equals("INT") ||  nome_var.equals("SEC") || 
+			   nome_var.equals("SOS1") || nome_var.equals("SOS2") || 		
 			   nome_var.equals("TYPE") || nome_var.equals("RHS") || nome_var.equals("ALL") 	) 
 				throw new ParseException(RB.getString("it.ssc.pl.milp.ScanLineFOFromString.msg4")+" ["+line+"]");
 			
