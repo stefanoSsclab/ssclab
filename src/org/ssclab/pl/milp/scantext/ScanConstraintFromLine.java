@@ -199,12 +199,12 @@ public class ScanConstraintFromLine {
 
 		int index=0;
 		line=line.trim();
-		if (line.toLowerCase().startsWith("int ")) {
+		if (line.matches("(?i)^int\\s+.+")) {
 			//se ho trovato delle varaibil intere , memorizzo l'informazione nel caso mi trovi in ambito 
 			//non MILP, altrimenti Exception
 			arraysProb.isMilp=true;
 			
-			if(line.matches("(?i)(int)\\s+(?i)(all)\\s*")) {
+			if(line.matches("(?i)(int)\\s+(all)\\s*")) {
 				for(int j=0;j<arraysProb.array_int.length;j++) {
 					arraysProb.array_int[j]=1;
 				}
@@ -242,10 +242,10 @@ public class ScanConstraintFromLine {
 				}
 			}		 
 		} 
-		else if (line.toLowerCase().startsWith("bin ")) {
+		else if (line.matches("(?i)^bin\\s+.+")) {
 			arraysProb.isMilp=true;
 			
-			if(line.matches("(?i)(bin)\\s+(?i)(all)\\s*")) {
+			if(line.matches("(?i)(bin)\\s+(all)\\s*")) {
 				for(int j=0;j<arraysProb.array_bin.length;j++) {
 					arraysProb.array_bin[j]=1;
 				}
@@ -282,9 +282,9 @@ public class ScanConstraintFromLine {
 				}	
 			}	
 		} 
-		else if (line.toLowerCase().startsWith("sec ")) {
+		else if (line.matches("(?i)^sec\\s+.+")) {
 			arraysProb.isMilp=true;
-			if(line.matches("(?i)(sec)\\s+(?i)(all)\\s*")) {
+			if(line.matches("(?i)(sec)\\s+(all)\\s*")) {
 				for(int j=0;j<arraysProb.array_sec.length;j++) {
 					arraysProb.array_sec[j]=1;
 				}
@@ -476,7 +476,8 @@ public class ScanConstraintFromLine {
 	
 	private void scanSos1(String line) throws LPException { 
 		int index=0;
-		if (line.toLowerCase().matches("\\s*sos[12]\\s*:\\s*bin(\\s*:\\s*force)?\\s*.*")) {
+		line=line.trim();
+		if (line.toLowerCase().matches("^sos[12]\\s*:\\s*bin(\\s*:\\s*force)?\\s*.*")) {
 			
 			arraysProb.isMilp=true;
 			
@@ -532,7 +533,7 @@ public class ScanConstraintFromLine {
 			arraysProb.listSosGroup.add(group);
 		} 
 		
-		else if (line.toLowerCase().matches("\\s*sos[12]\\s*:\\s*int\\s*.*")) {
+		else if (line.toLowerCase().matches("^sos[12]\\s*:\\s*int\\s*.*")) {
 			
 			arraysProb.isMilp=true;
 			
@@ -584,11 +585,11 @@ public class ScanConstraintFromLine {
 			}
 			arraysProb.listSosGroup.add(group);
 		} 
-		else if (line.toLowerCase().contains("sos1 ") || line.toLowerCase().contains("sos2 ")) {
+		else if (line.matches("(?i)^sos[12]\\s+.*")) {
 			
 			arraysProb.isMilp=true;
 			TYPE_SOS_GROUP typeSos;
-			if(line.toLowerCase().contains("sos1 "))  typeSos=TYPE_SOS_GROUP.SOS1;
+			if(line.matches("(?i)^sos1\\s+.*"))  typeSos=TYPE_SOS_GROUP.SOS1;
 			else  typeSos=TYPE_SOS_GROUP.SOS2;
 			
 			SosGroup group=new SosGroup(typeSos);
