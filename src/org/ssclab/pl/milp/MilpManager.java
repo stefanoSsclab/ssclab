@@ -15,6 +15,7 @@ import org.ssclab.pl.milp.Variable.TYPE_VAR;
 import org.ssclab.pl.milp.util.VectorsPL;
 import org.ssclab.ref.Input;
 import org.ssclab.step.parallel.Parallelizable;
+import org.ssclab.pl.milp.simplex.RevisedSimplex;
 import org.ssclab.pl.milp.simplex.Simplex;
 import org.ssclab.pl.milp.simplex.SimplexInterface;
 import org.ssclab.pl.milp.simplex.SimplexException;
@@ -38,6 +39,7 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 	private double branchFrac = 0.0;
 	private double parentOptimum = Double.NaN;
 	private Epsilons epsilons;
+	private boolean useRevisedSimplex = false;
 	private SolutionImpl solution_pl;
 	private SolutionType solutionType;
 	private MILP father;
@@ -110,6 +112,10 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 	void setEpsilons(Epsilons epsilons) {
 		this.epsilons=epsilons;
 	}
+
+	void setUseRevisedSimplex(boolean useRevisedSimplex) {
+		this.useRevisedSimplex = useRevisedSimplex;
+	}
 	
 	void setMaxIteration(int num_iteration) throws SimplexException  {
 		this.num_iteration=num_iteration;
@@ -153,7 +159,9 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 		printTableV( vectors_pl.C);
 		*/
 			
-		SimplexInterface simplex=new Simplex(vectors_pl.A, vectors_pl.B, vectors_pl.C,epsilons); 
+		SimplexInterface simplex = useRevisedSimplex
+			? new RevisedSimplex(vectors_pl.A, vectors_pl.B, vectors_pl.C, epsilons)
+			: new Simplex(vectors_pl.A, vectors_pl.B, vectors_pl.C, epsilons); 
 		simplex.setNumIterationMax(num_iteration);
 		simplex.setMilp(true);
 		

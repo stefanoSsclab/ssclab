@@ -56,6 +56,7 @@ public final class MILP  {
 	protected PLProblem father_pl_original_zero;
 	private Meta meta = new Meta();
 	private String title;
+	private boolean useRevisedSimplex=false;
 	//private Solution solutionForRelaxed;
 
 	{
@@ -394,6 +395,35 @@ public final class MILP  {
 	 * @throws Exception If the execution process generates an error
 	 */
 	
+
+	/**
+	 * Enables the Revised Simplex algorithm for solving the LP relaxations in Branch and Bound.
+	 * @return the MILP instance (this) for method chaining
+	 */
+	public MILP useRevisedSimplex() {
+		this.useRevisedSimplex = true;
+		this.milp_initiale.setUseRevisedSimplex(true);
+		return this;
+	}
+
+	/**
+	 * Sets whether to use the Revised Simplex algorithm instead of the classic Simplex.
+	 * @param useRevisedSimplex true to use Revised Simplex, false for classic Simplex
+	 * @return the MILP instance (this) for method chaining
+	 */
+	public MILP useRevisedSimplex(boolean useRevisedSimplex) {
+		this.useRevisedSimplex = useRevisedSimplex;
+		this.milp_initiale.setUseRevisedSimplex(useRevisedSimplex);
+		return this;
+	}
+
+	/**
+	 * @return true if the Revised Simplex algorithm is enabled
+	 */
+	public boolean isRevisedSimplex() {
+		return this.useRevisedSimplex;
+	}
+
 	public SolutionType resolve() throws Exception {
 		
 		if(title!=null) logger.log(SscLevel.INFO,RB.format("it.ssc.pl.milp.MILP.msg13")+" \""+title+"\"");

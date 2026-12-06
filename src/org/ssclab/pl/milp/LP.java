@@ -29,6 +29,7 @@ import org.ssclab.pl.milp.scantext.CheckSintaxText;
 import org.ssclab.pl.milp.scantext.ScanConstraintFromLine;
 import org.ssclab.pl.milp.scantext.ScanFoFromLine;
 import org.ssclab.pl.milp.scantext.ScanVarFromText;
+import org.ssclab.pl.milp.simplex.RevisedSimplex;
 import org.ssclab.pl.milp.simplex.Simplex;
 import org.ssclab.pl.milp.simplex.SimplexInterface;
 import org.ssclab.pl.milp.simplex.SimplexException;
@@ -51,7 +52,7 @@ public final class LP /*implements FormatTypeInput*/ {
 	public static double NaN=Double.NaN;
 	private static final Logger logger=SscLogger.getLogger();
 	private SolutionImpl solution_pl;
-	private int num_max_iteration=100_000_000;
+	private long num_max_iteration=100_000_000L;
 	private VectorsPL vectors_pl;
 	private Session session;
 	private final boolean isMilp=false;
@@ -66,6 +67,7 @@ public final class LP /*implements FormatTypeInput*/ {
 	private TARGET_FO target;
 	private Meta meta = new Meta();
 	private String title;
+	private boolean useRevisedSimplex=false;
 	
 	/*
 	private EPSILON epsilon=EPSILON._1E_M10;
@@ -633,7 +635,7 @@ public final class LP /*implements FormatTypeInput*/ {
 	*@return the LP instance (this) on which the method call is being made
 	*@throws LPException If an incorrect number (zero or negative) is set
 	*/
-	public LP setNumMaxIteration(int num_max_iteration) throws LPException  { 
+	public LP setNumMaxIteration(long num_max_iteration) throws LPException  { 
 		if(num_max_iteration <= 0) throw new LPException("Il numero massimo di iterazioni deve essere un numero positivo");
 		this.num_max_iteration=num_max_iteration;
 		return this;
@@ -645,7 +647,7 @@ public final class LP /*implements FormatTypeInput*/ {
 	*@return The maximum number of iterations
 	*/
 	
-	public int getNumMaxIteration()   { 
+	public long getNumMaxIteration()   { 
 		return this.num_max_iteration;
 	}
 	
@@ -665,6 +667,33 @@ public final class LP /*implements FormatTypeInput*/ {
 	*@return The type of solution found
 	*@throws Exception If the execution process generates an error
 	*/
+
+	/**
+	 * Enables the Revised Simplex algorithm for solving this LP problem.
+	 * @return the LP instance (this) for method chaining
+	 */
+	public LP useRevisedSimplex() {
+		this.useRevisedSimplex = true;
+		return this;
+	}
+
+	/**
+	 * Sets whether to use the Revised Simplex algorithm instead of the classic Simplex.
+	 * @param useRevisedSimplex true to use Revised Simplex, false for classic Simplex
+	 * @return the LP instance (this) for method chaining
+	 */
+	public LP useRevisedSimplex(boolean useRevisedSimplex) {
+		this.useRevisedSimplex = useRevisedSimplex;
+		return this;
+	}
+
+	/**
+	 * @return true if the Revised Simplex algorithm is enabled
+	 */
+	public boolean isRevisedSimplex() {
+		return this.useRevisedSimplex;
+	}
+
 	public SolutionType resolve() throws Exception {
 		
 		if(title!=null) logger.log(SscLevel.INFO,RB.format("it.ssc.pl.milp.MILP.msg13")+" \""+title+"\"");
@@ -675,7 +704,9 @@ public final class LP /*implements FormatTypeInput*/ {
 		
 		//l'oggetto simplex crea la tabella estesa per fase I da A e poi la svuoto subito dopo 
 		//aver creato la tabella
-		SimplexInterface simplex =new Simplex(vectors_pl.A, vectors_pl.B, vectors_pl.C,epsilons);
+		SimplexInterface simplex = useRevisedSimplex
+			? new RevisedSimplex(vectors_pl.A, vectors_pl.B, vectors_pl.C, epsilons)
+			: new Simplex(vectors_pl.A, vectors_pl.B, vectors_pl.C, epsilons);
 		simplex.setNumIterationMax(num_max_iteration);
 		simplex.setThreadsNumber(threadsNumber) ;
 		
