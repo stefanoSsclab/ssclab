@@ -30,6 +30,7 @@ import org.ssclab.pl.milp.SolutionType;
 		this.n = matrixPhase1.getNcolumn() - 1;
 
 		this.basis = basis_p1;
+		this.origC = C1.getVector();
 		
 		double[] C = updateC(matrixPhase1.getMatrix(),C1);
 		updateZ(matrixPhase1.getMatrix(),C1);

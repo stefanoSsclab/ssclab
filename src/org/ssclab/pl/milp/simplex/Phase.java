@@ -20,6 +20,7 @@ abstract class Phase {
 	protected int _N;
 	protected double epsilon;
 	protected double cepsilon;
+	protected double[] origC;
 	private ArrayList<Row> listIndici ;
 	
 	
@@ -278,18 +279,26 @@ abstract class Phase {
 
 	protected final int test_var_outgoing(int var_incoming) {
 		int row_var_outgoing = -1;
-		double collo_bottiglia_value= 0, collo_bottiglia_candidate_value=0;
+		double collo_bottiglia_value = Double.POSITIVE_INFINITY;
+		final double ratioTieTol = 1e-13;
 		for (int i = 0; i < _M; i++) {
-			if (TBEX[i][var_incoming] <= epsilon) {    
+			if (TBEX[i][var_incoming] <= epsilon) {
 				continue;
 			}
-			collo_bottiglia_candidate_value = TBEX[i][_N] / TBEX[i][var_incoming];
-			if (row_var_outgoing == -1 || collo_bottiglia_candidate_value < collo_bottiglia_value) {   //dovrebbe funzionare bland. Prendo la prima riga buona
+			double rhsVal = (TBEX[i][_N] <= 1e-12) ? 0.0 : TBEX[i][_N];
+			double collo_bottiglia_candidate_value = rhsVal / TBEX[i][var_incoming];
+			if (row_var_outgoing == -1 || collo_bottiglia_candidate_value < collo_bottiglia_value - ratioTieTol) {
 				row_var_outgoing = i;
 				collo_bottiglia_value = collo_bottiglia_candidate_value;
 			}
+			else if (Math.abs(collo_bottiglia_candidate_value - collo_bottiglia_value) <= ratioTieTol) {
+				// Regola di Bland: a parita' di rapporto minimo, esce la variabile in base con indice minimo
+				if (basis[i] < basis[row_var_outgoing]) {
+					row_var_outgoing = i;
+				}
+			}
 		}
-		return row_var_outgoing;  //se -1 OTTIMO ILLIMITATO. Tutti i coefficienti sulla colonna pivotale sono o zero o negativi
+		return row_var_outgoing;
 	}
 
 	//Test variabile entrante (senza Bland)
@@ -301,43 +310,33 @@ abstract class Phase {
 	protected final int test_var_incoming(boolean isPhase1, int n_aux) {
 		double TBEX_M[]=TBEX[_M];
 		double value_cj_var_incoming=0.0;
-		int index_var_incoming = 0;
-		int _N_Corretto=_N;
-		//System.out.println("ORIGINALE:"+_N_Corretto);
-		if( isPhase1) _N_Corretto=_N - n_aux;
-		//System.out.println("corrretto:"+_N_Corretto);
+		int index_var_incoming = -1;
+		int _N_Corretto = isPhase1 ? (_N - n_aux) : _N;
 		for (int j = 0; j < _N_Corretto; j++) {
-			//controllo se c'e' un qualche coefficente sulla f.o. maggiore di ZERO
-			//naturalmente relativo alle variabili non basiche. E prendo quello con valore piu alto. 
-			if (TBEX_M[ j]> (value_cj_var_incoming) ) { 
-				value_cj_var_incoming = TBEX_M[ j]; 
+			double rcTol = (origC != null && j < origC.length) ? epsilon * (1.0 + Math.abs(origC[j])) : epsilon;
+			if (TBEX_M[j] > rcTol && TBEX_M[j] > value_cj_var_incoming) {
+				value_cj_var_incoming = TBEX_M[j];
 				index_var_incoming = j;
 			}
 		}
-
-		//if (value_var_incoming > 0 && value_var_incoming < epsilon.getValue())  System.out.println("#######Value:"+value_var_incoming);
-		if (value_cj_var_incoming > epsilon ) return index_var_incoming;  // @@@@@@@ epsilon.getValue()
-		else return -1;  // optimal
+		return index_var_incoming;
 	}
 
 
 	protected final int test_var_incoming_bland() {
-		
+		return test_var_incoming_bland(false, 0);
+	}
+
+	protected final int test_var_incoming_bland(boolean isPhase1, int n_aux) {
 		double TBEX_M[]=TBEX[_M];
-		for (int j = 0; j < _N; j++) {
-			//Cerco la variabile entrante. La candidata dovrebbe essere quella con il costo piu elevato. 
-			//?? Ma per la regola di Bland prendo la prima 
-			//controllo se c'e' un qualche coefficente sull f.o. maggiore di ZERO
-			//naturalmente relativo alle variabili non basiche.
-			//10/08/2018
-			//Uso epsilon in quanto valori infinitesimali dei coefficienti danno incrementi infinitesimali 
-			//della fuinzione obiettivo. => Quindi uso epsilon. ?????????
-			//System.out.println("bland");
-			if (TBEX_M[j] > epsilon) {           
+		int _N_Corretto = isPhase1 ? (_N - n_aux) : _N;
+		for (int j = 0; j < _N_Corretto; j++) {
+			double rcTol = (origC != null && j < origC.length) ? epsilon * (1.0 + Math.abs(origC[j])) : epsilon;
+			if (TBEX_M[j] > rcTol) {
 				return j;
 			}
 		}
-		return -1; // ottimo
+		return -1;
 	}
 
 

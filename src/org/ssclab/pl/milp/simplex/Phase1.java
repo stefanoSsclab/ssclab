@@ -155,7 +155,7 @@ final class Phase1 extends Phase {
 			*/
 			
 			
-			if(isBaseDegenerate()) var_incoming = test_var_incoming_bland();
+			if(isBaseDegenerate()) var_incoming = test_var_incoming_bland(true, this.n_aux);
 			//MODIFICA IL 10/04/2024 PASSO TRUE E N_AUX PER NON CONSIDERARE LE 
 			//VARIABILI ARTIFICIALI COME CANDIDATE NEL RIENTRARE IN BASE. 
 			else var_incoming = test_var_incoming(true,this.n_aux);
