@@ -733,7 +733,7 @@ import org.ssclab.pl.milp.Variable.TYPE_VAR;
 
 		for(Constraint constraint:constraints) {
 			if(n!= constraint.getAj().length) {
-				throw new LPException(RB.format("it.ssc.pl.milp.CreateMilpProblem.msg48", constraint.getRel(),n)); 		 
+				throw new LPException(RB.format("it.ssc.pl.milp.CreateMilpProblem.msg48",n)); 		 
 			}
 		}
 	}

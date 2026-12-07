@@ -5,7 +5,7 @@ import org.ssclab.pl.milp.util.LPThreadsNumber;
 import org.ssclab.vector_spaces.Matrix;
 import org.ssclab.vector_spaces.MatrixException;
 import org.ssclab.vector_spaces.Vector;
-
+import org.ssclab.i18n.RB;
 import org.ssclab.pl.milp.Epsilons;
 import org.ssclab.pl.milp.SolutionType;
 
@@ -47,10 +47,10 @@ import org.ssclab.pl.milp.SolutionType;
 			C.traspose();
 		}
 		if(A.getNrow()!=B.lenght()) {
-			throw new SimplexException("Il numero di righe di A (matrice dei coefficienti) non si adatta al numero di componenti del vettore B dei termini noti");
+			throw new SimplexException(RB.format("org.ssclab.pl.milp.simplex.msg1", A.getNrow(),B.lenght()));
 		}
 		if(A.getNcolumn()!=C.lenght()) {
-			throw new SimplexException("Il numero di colonne di A (matrice dei coefficienti) non si adatta al numero di componenti del vettore C della funzione obiettivo");
+			throw new SimplexException(RB.format("org.ssclab.pl.milp.simplex.msg2", A.getNcolumn(),C.lenght()));
 		}
 		//matrice dei coefficienti dei vincoli
 		this.A=A;
@@ -100,7 +100,7 @@ import org.ssclab.pl.milp.SolutionType;
 	public SolutionType runPhaseTwo() throws Exception {
 		
 		if(this.type_solution_phase_one!=SolutionType.OPTIMUM) {
-			throw new SimplexException("Attenzione, la regione ammissibile del problema e' vuota. Non esistono soluzioni !");
+			throw new SimplexException(RB.format("org.ssclab.pl.milp.simplex.msg2"));
 		}
 		
 		//System.out.println("INIZIO PULIZIA");

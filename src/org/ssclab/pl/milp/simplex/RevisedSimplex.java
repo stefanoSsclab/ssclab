@@ -248,7 +248,7 @@ public final class RevisedSimplex implements SimplexInterface {
 
 		numIterationPhaseOne = iter;
 		if (sol == SolutionType.MAX_ITERATIUM) {
-			logger.log(SscLevel.WARNING, "Raggiunto il massimo numero di iterazioni " + numIterationMax);
+			logger.log(SscLevel.WARNING, RB.getString("org.ssclab.pl.milp.simplex.msg4")+" " + numIterationMax);
 		}
 
 		double z = 0.0;
@@ -268,9 +268,10 @@ public final class RevisedSimplex implements SimplexInterface {
 				logger.log(SscLevel.WARNING, RB.getString("it.ssc.pl.milp.Phase1.msg3"));
 			}
 			sol = SolutionType.VUOTUM;
-		} else if (sol == SolutionType.ILLIMITATUM) {
+		} 
+		else if (sol == SolutionType.ILLIMITATUM) {
 			if (!isMilp) {
-				logger.log(SscLevel.WARNING, "Fase Uno non ha raggiunto convergenza - Ottenuto ottimo illimitato. ");
+				logger.log(SscLevel.WARNING, RB.getString("org.ssclab.pl.milp.simplex.msg5"));
 			}
 		}
 
@@ -281,7 +282,7 @@ public final class RevisedSimplex implements SimplexInterface {
 	@Override
 	public SolutionType runPhaseTwo() throws Exception {
 		if (this.typeSolutionPhaseOne != SolutionType.OPTIMUM) {
-			throw new SimplexException("Attenzione, la regione ammissibile del problema e' vuota. Non esistono soluzioni !");
+			throw new SimplexException( RB.getString("org.ssclab.pl.milp.simplex.msg3"));
 		}
 
 		boolean cleaned = cleanAuxiliaryVariablesFromBasis();
@@ -337,7 +338,7 @@ public final class RevisedSimplex implements SimplexInterface {
 		}
 
 		numIterationPhaseTotal = iter;
-		logger.log(SscLevel.WARNING, "Raggiunto il massimo numero di iterazioni " + numIterationMax);
+		logger.log(SscLevel.WARNING, RB.getString("org.ssclab.pl.milp.simplex.msg4")+" " + numIterationMax);
 		typeSolutionPhaseTwo = SolutionType.MAX_ITERATIUM;
 		return typeSolutionPhaseTwo;
 	}
@@ -633,7 +634,7 @@ public final class RevisedSimplex implements SimplexInterface {
 				}
 			}
 			if (maxVal < 1e-13) {
-				throw new SimplexException("Base singolare durante la refactorizzazione LU nel Simplesso Riveduto");
+				throw new SimplexException(RB.getString("org.ssclab.pl.milp.simplex.msg6"));
 			}
 			if (pivotRow != k) {
 				double[] tmpU = denseWork[k];

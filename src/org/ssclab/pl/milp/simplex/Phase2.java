@@ -2,6 +2,7 @@ package org.ssclab.pl.milp.simplex;
 
 import java.util.logging.Logger;
 
+import org.ssclab.i18n.RB;
 import org.ssclab.log.SscLevel;
 import org.ssclab.log.SscLogger;
 import org.ssclab.pl.milp.util.LPThreadsNumber;
@@ -72,7 +73,7 @@ import org.ssclab.pl.milp.SolutionType;
 			this.iteration++;
 		}
 		
-		logger.log(SscLevel.WARNING,"Raggiunto il massimo numero di iterazioni "+(num_iteration));
+		logger.log(SscLevel.WARNING, RB.getString("org.ssclab.pl.milp.simplex.msg4")+" " + num_iteration);
 		return SolutionType.MAX_ITERATIUM;
 	}
 	

@@ -178,7 +178,7 @@ final class Phase1 extends Phase {
 			this.iteration++;
 		}
 		
-		if(solution== SolutionType.MAX_ITERATIUM) logger.log(SscLevel.WARNING,"Raggiunto il massimo numero di iterazioni "+(num_iteration));
+		if(solution== SolutionType.MAX_ITERATIUM) logger.log(SscLevel.WARNING, RB.getString("org.ssclab.pl.milp.simplex.msg4")+" " + num_iteration);
 		double z=getValueZ();
 		if(!isMilp) {
 			logger.log(SscLevel.INFO,RB.getString("it.ssc.pl.milp.Phase1.msg1")+z);
@@ -193,7 +193,7 @@ final class Phase1 extends Phase {
 			solution= SolutionType.VUOTUM;
 		}
 		else if(solution== SolutionType.ILLIMITATUM) {
-			if(!isMilp) logger.log(SscLevel.WARNING,"Fase Uno non ha raggiunto convergenza - Ottenuto ottimo illimitato. ");
+			if(!isMilp) logger.log(SscLevel.WARNING,RB.getString("org.ssclab.pl.milp.simplex.msg5"));
 		}
 		return solution;
 	}
