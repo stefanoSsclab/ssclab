@@ -1,0 +1,755 @@
+package org.ssclab.pl.milp2;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.ssclab.pl.milp.SolutionType;
+
+/**
+ * Parallel Branch-and-Cut MILP solver engine.
+ * Combines Presolve, Revised Dual Simplex with Warm-Start & Sparse LU,
+ * Multi-family Cut Generation (GMI, MIR, Lifted Cover, Clique, Flow Cover),
+ * Primal Heuristics (Rounding, Diving, Feasibility Pump),
+ * Reliability Branching, and Hybrid Best-Bound/Best-Estimate Parallel Search.
+ */
+public final class BranchAndCutSolver {
+
+    public static final class SolveOutcome {
+        public final SolutionType status;
+        public final double[] relaxedValues;
+        public final double[] incumbentValues;
+        public final SolverStats stats;
+
+        public SolveOutcome(SolutionType status, double[] relaxedValues, double[] incumbentValues, SolverStats stats) {
+            this.status = status;
+            this.relaxedValues = relaxedValues;
+            this.incumbentValues = incumbentValues;
+            this.stats = stats;
+        }
+    }
+
+    private final MipModel originalModel;
+    private final SolverConfig config;
+    private final SolverStats stats;
+
+    private MipModel treeModel;
+    private Presolver.PostsolveMap postMap;
+    private Presolver.ConflictGraph conflictGraph;
+    private Map<Integer, Presolver.VubInfo> vubMap;
+    private PseudoCostTable pseudoCosts;
+    private NodeQueue queue;
+    private boolean pureIntegerObjective;
+
+    private double[] relaxedValues;
+    private double[] incumbentValues;
+    private double incumbentInternalObj = Double.POSITIVE_INFINITY;
+    private volatile double globalCutoff = Double.POSITIVE_INFINITY;
+    private final AtomicBoolean hitMaxSimplex = new AtomicBoolean(false);
+    private final AtomicBoolean workerError = new AtomicBoolean(false);
+    private DualSimplexSolver polishSolver;
+    private BasisSnapshot polishBaseSnap;
+
+    public BranchAndCutSolver(MipModel originalModel, SolverConfig config) {
+        this.originalModel = originalModel;
+        this.config = config;
+        this.stats = new SolverStats();
+    }
+
+    public SolveOutcome solve() {
+        long totalStart = System.nanoTime();
+        try {
+            return solveInternal();
+        } finally {
+            stats.totalTimeNanos = System.nanoTime() - totalStart;
+        }
+    }
+
+    private SolveOutcome solveInternal() {
+        // 1. Solve root LP on original model to populate getRelaxedSolution() and test trivial integrality
+        DualSimplexSolver origSolver = new DualSimplexSolver(originalModel, config);
+        long tLp = System.nanoTime();
+        DualSimplexSolver.LpResult origRoot = origSolver.solveInitial(config.maxLpIterations);
+        stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+        stats.lpSolves.incrementAndGet();
+        stats.simplexIterations.addAndGet(origRoot.iterations);
+
+        if (origRoot.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
+            return new SolveOutcome(SolutionType.VUOTUM, null, null, stats);
+        }
+        if (origRoot.status == DualSimplexSolver.LpStatus.UNBOUNDED) {
+            return new SolveOutcome(SolutionType.ILLIMITATUM, null, null, stats);
+        }
+        if (origRoot.status == DualSimplexSolver.LpStatus.ITERATION_LIMIT) {
+            return new SolveOutcome(SolutionType.MAX_ITERATIUM, null, null, stats);
+        }
+        if (origRoot.status != DualSimplexSolver.LpStatus.OPTIMAL) {
+            return new SolveOutcome(SolutionType.VUOTUM, null, null, stats);
+        }
+
+        relaxedValues = Arrays.copyOf(origRoot.primalValues, originalModel.numVars);
+        stats.rootRelaxedObj = originalModel.toOriginalObjective(origRoot.objVal);
+        this.polishSolver = origSolver;
+        this.polishBaseSnap = origRoot.basis;
+
+        // Check if relaxed solution is already integer/SOS/semicont feasible (MUST verify BEFORE snapping!)
+        if (originalModel.verifyFeasibility(relaxedValues, config)) {
+            double[] polished = polishFixedIntegerSolution(relaxedValues);
+            incumbentValues = (polished != null) ? polished : Arrays.copyOf(relaxedValues, originalModel.numVars);
+            double obj = originalModel.evaluateOriginalObjective(incumbentValues);
+            incumbentInternalObj = originalModel.toInternalObjective(obj);
+            stats.incumbentObj = obj;
+            stats.bestBound = obj;
+            SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
+            return new SolveOutcome(st, relaxedValues, incumbentValues, stats);
+        }
+
+        if (stats.lpSolves.get() >= config.maxSimplexes) {
+            return new SolveOutcome(SolutionType.MAX_NUM_SIMPLEX, relaxedValues, null, stats);
+        }
+
+        // 2. Presolve
+        Presolver.PresolveResult pres = Presolver.presolve(originalModel, config, stats);
+        if (pres.infeasible) {
+            return new SolveOutcome(SolutionType.VUOTUM, relaxedValues, null, stats);
+        }
+
+        MipModel pModel = pres.presolvedModel;
+        this.postMap = pres.postsolveMap;
+        this.conflictGraph = pres.conflictGraph;
+        this.vubMap = pres.vubMap;
+        this.pureIntegerObjective = pModel.hasPureIntegerObjective();
+        this.queue = new NodeQueue(config.justTakeFeasible);
+
+        // Handle case where presolve fixed all variables
+        if (pModel.numVars == 0) {
+            double[] origSol = postMap.unmapSolution(new double[0]);
+            originalModel.snapIntegers(origSol);
+            if (originalModel.verifyFeasibility(origSol, config)) {
+                incumbentValues = origSol;
+                double obj = originalModel.evaluateOriginalObjective(origSol);
+                incumbentInternalObj = originalModel.toInternalObjective(obj);
+                stats.incumbentObj = obj;
+                stats.bestBound = obj;
+                SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
+                return new SolveOutcome(st, relaxedValues, incumbentValues, stats);
+            }
+            return new SolveOutcome(SolutionType.VUOTUM, relaxedValues, null, stats);
+        }
+
+        // 3. Solve presolved root LP
+        DualSimplexSolver rootSolver = new DualSimplexSolver(pModel, config);
+        tLp = System.nanoTime();
+        DualSimplexSolver.LpResult pRoot = rootSolver.solveInitial(config.maxLpIterations);
+        stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+        stats.lpSolves.incrementAndGet();
+        stats.simplexIterations.addAndGet(pRoot.iterations);
+        stats.nodesExplored.incrementAndGet();
+
+        if (pRoot.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
+            return new SolveOutcome(SolutionType.VUOTUM, relaxedValues, null, stats);
+        }
+        if (pRoot.status == DualSimplexSolver.LpStatus.UNBOUNDED) {
+            return new SolveOutcome(SolutionType.ILLIMITATUM, relaxedValues, null, stats);
+        }
+        if (pRoot.status != DualSimplexSolver.LpStatus.OPTIMAL) {
+            return new SolveOutcome(SolutionType.MAX_ITERATIUM, relaxedValues, null, stats);
+        }
+
+        double[] rootLb = pModel.copyLb();
+        double[] rootUb = pModel.copyUb();
+
+        // Check rounding heuristic immediately
+        if (config.enableHeuristics) {
+            double[] rCand = PrimalHeuristics.tryRounding(pModel, originalModel, postMap, pRoot.primalValues, rootLb, rootUb, config);
+            if (rCand != null) {
+                tryUpdateIncumbent(rCand, true);
+                if (config.justTakeFeasible && incumbentValues != null) {
+                    return new SolveOutcome(SolutionType.FEASIBLE, relaxedValues, incumbentValues, stats);
+                }
+            }
+        }
+
+        // Check exact feasibility at presolved root BEFORE snapping (polishing snaps and re-verifies)
+        double[] pSnapOrig = postMap.unmapSolution(pRoot.primalValues);
+        if (originalModel.verifyFeasibility(pSnapOrig, config) && tryUpdateIncumbent(pSnapOrig, false)) {
+            if (pRoot.objVal >= globalCutoff - 1e-9) {
+                stats.bestBound = originalModel.toOriginalObjective(pRoot.objVal);
+                SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
+                return new SolveOutcome(st, relaxedValues, incumbentValues, stats);
+            }
+        }
+
+        // 4. Root Cut Loop
+        List<Cut> rootCuts = new ArrayList<>();
+        if (config.enableCuts && pModel.numRows > 0 && pModel.hasIntegerOrBinaryVars()) {
+            CutManager rootCutMgr = new CutManager(pModel, config, conflictGraph, vubMap, stats);
+            double prevObj = pRoot.objVal;
+            int stallCount = 0;
+
+            for (int round = 0; round < config.maxCutRoundsRoot; round++) {
+                if (pRoot.objVal >= globalCutoff - 1e-9 || stats.lpSolves.get() >= config.maxSimplexes) {
+                    break;
+                }
+                List<Cut> newCuts = rootCutMgr.separate(rootSolver, pRoot.primalValues, rootLb, rootUb, true);
+                if (newCuts.isEmpty()) {
+                    break;
+                }
+
+                tLp = System.nanoTime();
+                DualSimplexSolver.LpResult nextRes = rootSolver.addCutsAndReoptimize(newCuts, config.maxLpIterations);
+                stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+                stats.lpSolves.incrementAndGet();
+                stats.simplexIterations.addAndGet(nextRes.iterations);
+
+                if (nextRes.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
+                    if (incumbentValues != null) {
+                        stats.bestBound = stats.incumbentObj;
+                        return new SolveOutcome(SolutionType.OPTIMUM, relaxedValues, incumbentValues, stats);
+                    }
+                    return new SolveOutcome(SolutionType.VUOTUM, relaxedValues, null, stats);
+                }
+                if (nextRes.status != DualSimplexSolver.LpStatus.OPTIMAL) {
+                    break;
+                }
+                pRoot = nextRes;
+                rootCuts.addAll(newCuts);
+
+                if (config.enableHeuristics) {
+                    double[] rCand = PrimalHeuristics.tryRounding(pModel, originalModel, postMap, pRoot.primalValues, rootLb, rootUb, config);
+                    if (rCand != null) {
+                        tryUpdateIncumbent(rCand, true);
+                        if (config.justTakeFeasible && incumbentValues != null) {
+                            return new SolveOutcome(SolutionType.FEASIBLE, relaxedValues, incumbentValues, stats);
+                        }
+                    }
+                }
+
+                double delta = pRoot.objVal - prevObj;
+                if (delta < 1e-6 * (1.0 + Math.abs(prevObj))) {
+                    stallCount++;
+                    if (stallCount >= 2) {
+                        break;
+                    }
+                } else {
+                    stallCount = 0;
+                }
+                prevObj = pRoot.objVal;
+            }
+        }
+
+        stats.rootAfterCutsObj = originalModel.toOriginalObjective(pRoot.objVal);
+
+        // Check if cut loop closed the gap (verify BEFORE snapping)
+        double[] postCutOrig = postMap.unmapSolution(pRoot.primalValues);
+        if (originalModel.verifyFeasibility(postCutOrig, config)) {
+            tryUpdateIncumbent(postCutOrig, false);
+        }
+
+        // Root diving & feasibility pump heuristics
+        if (config.enableHeuristics && pRoot.objVal < globalCutoff - 1e-9) {
+            double[] diveCand = PrimalHeuristics.tryDiving(
+                    rootSolver, pModel, originalModel, postMap,
+                    pRoot.primalValues, rootLb, rootUb, pRoot.basis, config, stats);
+            if (diveCand != null) {
+                tryUpdateIncumbent(diveCand, true);
+                if (config.justTakeFeasible && incumbentValues != null) {
+                    return new SolveOutcome(SolutionType.FEASIBLE, relaxedValues, incumbentValues, stats);
+                }
+            }
+            if (incumbentValues == null) {
+                double[] fpCand = PrimalHeuristics.tryFeasibilityPump(pModel, originalModel, postMap, pRoot.primalValues, config);
+                if (fpCand != null) {
+                    tryUpdateIncumbent(fpCand, true);
+                    if (config.justTakeFeasible && incumbentValues != null) {
+                        return new SolveOutcome(SolutionType.FEASIBLE, relaxedValues, incumbentValues, stats);
+                    }
+                }
+            }
+        }
+
+        if (pRoot.objVal >= globalCutoff - 1e-9) {
+            stats.bestBound = stats.incumbentObj;
+            SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
+            return new SolveOutcome(st, relaxedValues, incumbentValues, stats);
+        }
+
+        if (stats.lpSolves.get() >= config.maxSimplexes) {
+            return new SolveOutcome(SolutionType.MAX_NUM_SIMPLEX, relaxedValues, incumbentValues, stats);
+        }
+
+        // 5. Build treeModel incorporating globally valid root cuts
+        this.treeModel = buildTreeModelWithRootCuts(pModel, rootCuts);
+        this.pseudoCosts = new PseudoCostTable(treeModel.numVars);
+
+        // Create initial branch children from root LP solution
+        DualSimplexSolver treeRootSolver = new DualSimplexSolver(treeModel, config);
+        BasisSnapshot rootSnap = (rootCuts.isEmpty() || pRoot.basis.numRows == treeModel.numRows)
+                ? pRoot.basis
+                : null;
+        if (rootSnap != null) {
+            // Sync solver state for strong branching at root
+            treeRootSolver.warmStartSolve(rootSnap, rootLb, rootUb, config.maxLpIterations, false);
+        }
+
+        BranchingStrategy.BranchDecision rootDec = BranchingStrategy.selectBranch(
+                treeModel, treeRootSolver, pseudoCosts,
+                pRoot.primalValues, rootLb, rootUb, pRoot.objVal, globalCutoff, 0, config, stats);
+
+        if (rootDec == null) {
+            double[] orig = postMap.unmapSolution(pRoot.primalValues);
+            if (originalModel.verifyFeasibility(orig, config) && tryUpdateIncumbent(orig, false)) {
+                stats.bestBound = stats.incumbentObj;
+                return new SolveOutcome(config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM,
+                        relaxedValues, incumbentValues, stats);
+            }
+            return new SolveOutcome(SolutionType.VUOTUM, relaxedValues, null, stats);
+        }
+
+        if (rootDec.action == BranchingStrategy.Action.PRUNE_NODE) {
+            if (incumbentValues != null) {
+                stats.bestBound = stats.incumbentObj;
+                return new SolveOutcome(SolutionType.OPTIMUM, relaxedValues, incumbentValues, stats);
+            }
+            return new SolveOutcome(SolutionType.VUOTUM, relaxedValues, null, stats);
+        }
+
+        if (rootDec.action == BranchingStrategy.Action.RESOLVE_TIGHTENED) {
+            SearchNode tightenedRoot = new SearchNode(rootLb, rootUb, rootSnap, pRoot.objVal, pRoot.objVal, 0, -1, false, 0.0);
+            queue.push(tightenedRoot);
+        } else {
+            pushDecisionChildren(rootDec, rootLb, rootUb, rootSnap, pRoot.objVal, 0);
+        }
+
+        // 6. Execute Branch-and-Cut search (single-threaded or parallel worker pool)
+        if (config.numThreads <= 1) {
+            runWorkerLoop(true);
+        } 
+        else {
+            int workers = Math.min(config.numThreads, 64);
+            ExecutorService pool = Executors.newFixedThreadPool(workers);
+            CountDownLatch latch = new CountDownLatch(workers);
+            try {
+                for (int w = 0; w < workers; w++) {
+                    pool.submit(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                runWorkerLoop(false);
+                            } catch (Throwable t) {
+                                workerError.set(true);
+                                queue.requestStop();
+                            } finally {
+                                latch.countDown();
+                            }
+                        }
+                    });
+                }
+                latch.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                queue.requestStop();
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+
+        if (hitMaxSimplex.get()) {
+            return new SolveOutcome(SolutionType.MAX_NUM_SIMPLEX, relaxedValues, incumbentValues, stats);
+        }
+        if (incumbentValues != null) {
+            stats.bestBound = config.justTakeFeasible ? stats.incumbentObj : stats.incumbentObj;
+            SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
+            return new SolveOutcome(st, relaxedValues, incumbentValues, stats);
+        }
+        return new SolveOutcome(SolutionType.VUOTUM, relaxedValues, null, stats);
+    }
+
+    private void runWorkerLoop(boolean singleThread) {
+        DualSimplexSolver solver = new DualSimplexSolver(treeModel, config);
+        CutManager cutMgr = (config.enableCuts && treeModel.numRows > 0 && treeModel.hasIntegerOrBinaryVars())
+                ? new CutManager(treeModel, config, conflictGraph, vubMap, stats)
+                : null;
+        int baseTreeRows = solver.getBaseNumRows();
+
+        while (!queue.isStopRequested()) {
+            SearchNode current = queue.popOrWait();
+            if (current == null) {
+                break;
+            }
+            try {
+                // Local plunging loop to preserve hot LU factorization
+                int plungeDepth = 0;
+                boolean hotLuAvailable = false;
+
+                while (current != null && !queue.isStopRequested()) {
+                    if (stats.lpSolves.get() >= config.maxSimplexes) {
+                        hitMaxSimplex.set(true);
+                        queue.requestStop();
+                        break;
+                    }
+                    if (current.parentBound >= globalCutoff - 1e-9) {
+                        stats.nodesPrunedByBound.incrementAndGet();
+                        break;
+                    }
+
+                    // Truncate any tree-local cuts before solving next node
+                    if (solver.getNumRows() > baseTreeRows) {
+                        solver.truncateCuts(baseTreeRows);
+                        hotLuAvailable = false;
+                    }
+
+                    long tLp = System.nanoTime();
+                    DualSimplexSolver.LpResult res = solver.warmStartSolve(
+                            current.basis, current.lb, current.ub, config.maxLpIterations, hotLuAvailable);
+                    stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+                    stats.lpSolves.incrementAndGet();
+                    stats.simplexIterations.addAndGet(res.iterations);
+                    stats.nodesExplored.incrementAndGet();
+
+                    if (res.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
+                        stats.nodesPrunedByInfeasibility.incrementAndGet();
+                        break;
+                    }
+                    if (res.status != DualSimplexSolver.LpStatus.OPTIMAL) {
+                        break;
+                    }
+
+                    // Record pseudo-cost observation from parent->child
+                    if (current.branchVar >= 0) {
+                        double deg = res.objVal - current.parentBound;
+                        pseudoCosts.record(current.branchVar, current.branchUp, current.branchFrac, deg);
+                    }
+
+                    if (res.objVal >= globalCutoff - 1e-9) {
+                        stats.nodesPrunedByBound.incrementAndGet();
+                        break;
+                    }
+
+                    // Optional shallow-depth tree cuts
+                    if (cutMgr != null && current.depth <= config.maxCutDepthTree && config.maxCutRoundsTree > 0) {
+                        List<Cut> nodeCuts = cutMgr.separate(solver, res.primalValues, current.lb, current.ub, false);
+                        if (!nodeCuts.isEmpty()) {
+                            tLp = System.nanoTime();
+                            DualSimplexSolver.LpResult cutRes = solver.addCutsAndReoptimize(nodeCuts, config.maxLpIterations);
+                            stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+                            stats.lpSolves.incrementAndGet();
+                            stats.simplexIterations.addAndGet(cutRes.iterations);
+
+                            if (cutRes.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
+                                stats.nodesPrunedByInfeasibility.incrementAndGet();
+                                break;
+                            }
+                            if (cutRes.status == DualSimplexSolver.LpStatus.OPTIMAL) {
+                                res = cutRes;
+                                if (res.objVal >= globalCutoff - 1e-9) {
+                                    stats.nodesPrunedByBound.incrementAndGet();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Check feasibility in original model BEFORE snapping
+                    double[] origCand = postMap.unmapSolution(res.primalValues);
+                    if (originalModel.verifyFeasibility(origCand, config) && tryUpdateIncumbent(origCand, false)) {
+                        break;
+                    }
+
+                    // Light rounding heuristic at node
+                    if (config.enableHeuristics) {
+                        double[] rCand = PrimalHeuristics.tryRounding(
+                                treeModel, originalModel, postMap, res.primalValues, current.lb, current.ub, config);
+                        if (rCand != null) {
+                            tryUpdateIncumbent(rCand, true);
+                            if (res.objVal >= globalCutoff - 1e-9 || queue.isStopRequested()) {
+                                break;
+                            }
+                        }
+                    }
+
+                    // Branching decision
+                    BranchingStrategy.BranchDecision dec = BranchingStrategy.selectBranch(
+                            treeModel, solver, pseudoCosts,
+                            res.primalValues, current.lb, current.ub, res.objVal,
+                            globalCutoff, current.depth, config, stats);
+
+                    if (dec == null) {
+                        // All integer/SOS/semicont conditions satisfied in treeModel; verify in originalModel
+                        if (originalModel.verifyFeasibility(origCand, config)) {
+                            tryUpdateIncumbent(origCand, false);
+                        }
+                        break;
+                    }
+                    if (dec.action == BranchingStrategy.Action.PRUNE_NODE) {
+                        stats.nodesPrunedByBound.incrementAndGet();
+                        break;
+                    }
+                    if (dec.action == BranchingStrategy.Action.RESOLVE_TIGHTENED) {
+                        current = new SearchNode(current.lb, current.ub, res.basis, res.objVal, res.objVal,
+                                current.depth, -1, false, 0.0);
+                        hotLuAvailable = true;
+                        continue;
+                    }
+
+                    // Build two children; plunge preferred child if within maxPlungeDepth, push sibling to queue
+                    SearchNode[] children = buildChildren(dec, current.lb, current.ub, res.basis, res.objVal, current.depth);
+                    SearchNode primaryChild = children[0];
+                    SearchNode secondaryChild = children[1];
+
+                    if (secondaryChild != null) {
+                        queue.push(secondaryChild);
+                    }
+                    if (primaryChild != null && plungeDepth < config.maxPlungeDepth) {
+                        current = primaryChild;
+                        plungeDepth++;
+                        hotLuAvailable = (solver.getNumRows() == baseTreeRows);
+                    } else {
+                        if (primaryChild != null) {
+                            queue.push(primaryChild);
+                        }
+                        current = null;
+                    }
+                }
+            } finally {
+                queue.markWorkerFinished();
+            }
+        }
+    }
+
+    private void pushDecisionChildren(BranchingStrategy.BranchDecision dec,
+            double[] lb, double[] ub, BasisSnapshot snap, double parentObj, int depth) {
+        SearchNode[] children = buildChildren(dec, lb, ub, snap, parentObj, depth);
+        if (children[0] != null) queue.push(children[0]);
+        if (children[1] != null) queue.push(children[1]);
+    }
+
+    /**
+     * Returns [preferredPlungeChild, secondaryQueueChild].
+     */
+    private SearchNode[] buildChildren(BranchingStrategy.BranchDecision dec,
+            double[] lb, double[] ub, BasisSnapshot snap, double parentObj, int depth) {
+        int n = treeModel.numVars;
+        SearchNode c1 = null;
+        SearchNode c2 = null;
+
+        if (dec.action == BranchingStrategy.Action.BRANCH_INTEGER) {
+            int j = dec.varIdx;
+            double v = dec.varVal;
+            double fDown = v - dec.downBound;
+            double fUp = dec.upBound - v;
+
+            if (lb[j] <= dec.downBound + config.primalTol) {
+                double[] dLb = Arrays.copyOf(lb, n);
+                double[] dUb = Arrays.copyOf(ub, n);
+                dUb[j] = dec.downBound;
+                c1 = new SearchNode(dLb, dUb, snap, parentObj, dec.downEstimate, depth + 1, j, false, fDown);
+            }
+            if (ub[j] >= dec.upBound - config.primalTol) {
+                double[] uLb = Arrays.copyOf(lb, n);
+                double[] uUb = Arrays.copyOf(ub, n);
+                uLb[j] = dec.upBound;
+                c2 = new SearchNode(uLb, uUb, snap, parentObj, dec.upEstimate, depth + 1, j, true, fUp);
+            }
+            if (dec.preferUpFirst) {
+                return new SearchNode[] { c2, c1 };
+            }
+            return new SearchNode[] { c1, c2 };
+        }
+
+        if (dec.action == BranchingStrategy.Action.BRANCH_SEMICONT) {
+            int j = dec.varIdx;
+            if (lb[j] <= 0.0 + config.primalTol && ub[j] >= 0.0 - config.primalTol) {
+                double[] zLb = Arrays.copyOf(lb, n);
+                double[] zUb = Arrays.copyOf(ub, n);
+                zLb[j] = 0.0;
+                zUb[j] = 0.0;
+                c1 = new SearchNode(zLb, zUb, snap, parentObj, parentObj, depth + 1, -1, false, 0.0);
+            }
+            if (ub[j] >= dec.upBound - config.primalTol) {
+                double[] iLb = Arrays.copyOf(lb, n);
+                double[] iUb = Arrays.copyOf(ub, n);
+                iLb[j] = Math.max(iLb[j], dec.upBound);
+                c2 = new SearchNode(iLb, iUb, snap, parentObj, parentObj, depth + 1, -1, false, 0.0);
+            }
+            return new SearchNode[] { c1, c2 };
+        }
+
+        if (dec.action == BranchingStrategy.Action.BRANCH_SOS) {
+            if (dec.sosLeftFixZero != null) {
+                double[] lLb = Arrays.copyOf(lb, n);
+                double[] lUb = Arrays.copyOf(ub, n);
+                boolean ok = true;
+                for (int idx : dec.sosLeftFixZero) {
+                    if (lLb[idx] > config.primalTol || lUb[idx] < -config.primalTol) {
+                        ok = false;
+                        break;
+                    }
+                    lLb[idx] = 0.0;
+                    lUb[idx] = 0.0;
+                }
+                if (ok) {
+                    c1 = new SearchNode(lLb, lUb, snap, parentObj, parentObj, depth + 1, -1, false, 0.0);
+                }
+            }
+            if (dec.sosRightFixZero != null) {
+                double[] rLb = Arrays.copyOf(lb, n);
+                double[] rUb = Arrays.copyOf(ub, n);
+                boolean ok = true;
+                for (int idx : dec.sosRightFixZero) {
+                    if (rLb[idx] > config.primalTol || rUb[idx] < -config.primalTol) {
+                        ok = false;
+                        break;
+                    }
+                    rLb[idx] = 0.0;
+                    rUb[idx] = 0.0;
+                }
+                if (ok) {
+                    c2 = new SearchNode(rLb, rUb, snap, parentObj, parentObj, depth + 1, -1, false, 0.0);
+                }
+            }
+            return new SearchNode[] { c1, c2 };
+        }
+
+        return new SearchNode[] { null, null };
+    }
+
+    private synchronized boolean tryUpdateIncumbent(double[] origX, boolean fromHeuristic) {
+        if (!originalModel.verifyFeasibility(origX, config)) {
+            return false;
+        }
+        double[] candidate = polishFixedIntegerSolution(origX);
+        if (candidate == null) {
+            return false;
+        }
+        double origObj = originalModel.evaluateOriginalObjective(candidate);
+        double intObj = originalModel.toInternalObjective(origObj);
+        if (incumbentValues == null || intObj < incumbentInternalObj - 1e-11) {
+            incumbentValues = Arrays.copyOf(candidate, candidate.length);
+            incumbentInternalObj = intObj;
+            stats.incumbentObj = origObj;
+            if (fromHeuristic) {
+                stats.heuristicSolutions.incrementAndGet();
+            }
+            double newCutoff = pureIntegerObjective
+                    ? (Math.rint(intObj) - 1.0 + 1e-6)
+                    : (intObj - 1e-9);
+            if (newCutoff < globalCutoff) {
+                globalCutoff = newCutoff;
+            }
+            queue.updateCutoff(globalCutoff);
+            if (config.justTakeFeasible) {
+                queue.requestStop();
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Re-solves the original continuous LP with all integer/binary variables fixed
+     * to their exact snapped values so continuous variables reach full machine precision.
+     * Returns null if snapping (and polishing) yields an infeasible point.
+     */
+    private double[] polishFixedIntegerSolution(double[] origX) {
+        boolean hasContinuous = false;
+        for (int j = 0; j < originalModel.numVars; j++) {
+            if (originalModel.varType[j] == MipModel.VAR_CONTINUOUS) {
+                hasContinuous = true;
+                break;
+            }
+        }
+        int n = originalModel.numVars;
+        if (!hasContinuous || polishSolver == null) {
+            double[] snapped = Arrays.copyOf(origX, n);
+            originalModel.snapIntegers(snapped);
+            return originalModel.verifyFeasibility(snapped, config) ? snapped : null;
+        }
+        double[] pLb = new double[n];
+        double[] pUb = new double[n];
+        for (int j = 0; j < n; j++) {
+            if (originalModel.varType[j] != MipModel.VAR_CONTINUOUS) {
+                double iv = Math.rint(origX[j]);
+                if (iv == -0.0) iv = 0.0;
+                pLb[j] = iv;
+                pUb[j] = iv;
+            } else if (originalModel.isSemicont[j]) {
+                if (Math.abs(origX[j]) <= config.feasCheckTol) {
+                    pLb[j] = 0.0;
+                    pUb[j] = 0.0;
+                } else {
+                    pLb[j] = Math.max(originalModel.lb[j], originalModel.semiLower[j]);
+                    pUb[j] = originalModel.ub[j];
+                }
+            } else {
+                pLb[j] = originalModel.lb[j];
+                pUb[j] = originalModel.ub[j];
+            }
+        }
+        if (!originalModel.sosConstraints.isEmpty()) {
+            for (int g = 0; g < originalModel.sosConstraints.size(); g++) {
+                MipModel.SosConstraint sos = originalModel.sosConstraints.get(g);
+                for (int k = 0; k < sos.varIndices.length; k++) {
+                    int v = sos.varIndices[k];
+                    if (Math.abs(origX[v]) <= config.feasCheckTol) {
+                        pLb[v] = 0.0;
+                        pUb[v] = 0.0;
+                    }
+                }
+            }
+        }
+        DualSimplexSolver.LpResult res = polishSolver.warmStartSolve(
+                polishBaseSnap, pLb, pUb, config.maxLpIterations, false);
+        if (res.status == DualSimplexSolver.LpStatus.OPTIMAL && res.primalValues != null) {
+            double[] polished = Arrays.copyOf(res.primalValues, n);
+            originalModel.snapIntegers(polished);
+            if (originalModel.verifyFeasibility(polished, config)) {
+                polishBaseSnap = res.basis;
+                return polished;
+            }
+        }
+        if (res.status != DualSimplexSolver.LpStatus.INFEASIBLE) {
+            double[] snapped = Arrays.copyOf(origX, n);
+            originalModel.snapIntegers(snapped);
+            if (originalModel.verifyFeasibility(snapped, config)) {
+                return snapped;
+            }
+        }
+        return null;
+    }
+
+    private static MipModel buildTreeModelWithRootCuts(MipModel pModel, List<Cut> rootCuts) {
+        if (rootCuts == null || rootCuts.isEmpty()) {
+            return pModel;
+        }
+        int oldM = pModel.numRows;
+        int newM = oldM + rootCuts.size();
+        int[][] rCols = new int[newM][];
+        double[][] rVals = new double[newM][];
+        double[] rLhs = new double[newM];
+        double[] rRhs = new double[newM];
+
+        for (int i = 0; i < oldM; i++) {
+            rCols[i] = pModel.rowColIdx[i];
+            rVals[i] = pModel.rowVal[i];
+            rLhs[i] = pModel.rowLhs[i];
+            rRhs[i] = pModel.rowRhs[i];
+        }
+        for (int k = 0; k < rootCuts.size(); k++) {
+            Cut c = rootCuts.get(k);
+            rCols[oldM + k] = c.cols;
+            rVals[oldM + k] = c.vals;
+            rLhs[oldM + k] = Double.NEGATIVE_INFINITY;
+            rRhs[oldM + k] = c.rhs;
+        }
+        return new MipModel(
+                pModel.numVars, newM, pModel.maximize, pModel.obj, pModel.objOffset,
+                pModel.lb, pModel.ub, pModel.varType,
+                pModel.isSemicont, pModel.semiLower, pModel.semiUpper,
+                pModel.varNames, rCols, rVals, rLhs, rRhs, pModel.sosConstraints);
+    }
+}
