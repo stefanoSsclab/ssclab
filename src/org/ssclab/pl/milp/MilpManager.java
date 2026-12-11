@@ -42,10 +42,10 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 	private boolean useRevisedSimplex = false;
 	private SolutionImpl solution_pl;
 	private SolutionType solutionType;
-	private MILP father;
+	private MILP2 father;
 
 	
-	MilpManager(Input input_sparse,Session session, FormatType format, MILP father) throws InvalidSessionException, Exception {
+	MilpManager(Input input_sparse,Session session, FormatType format, MILP2 father) throws InvalidSessionException, Exception {
 		id=createId();  
 		DataSource milp_data_source=session.createDataSource(input_sparse);
 		if(format==FormatType.SPARSE) pl_current=CreatePLProblem.createFromSparse(milp_data_source,isMilp);
@@ -65,7 +65,7 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 	 * 
 	 */
 	
-	MilpManager(LinearObjectiveFunction f,ArrayList<Constraint> constraints, MILP father,ArrayList<String> list_var) throws InvalidSessionException, Exception {
+	MilpManager(LinearObjectiveFunction f,ArrayList<Constraint> constraints, MILP2 father,ArrayList<String> list_var) throws InvalidSessionException, Exception {
 		id=createId(); 
 		pl_current=CreatePLProblem.create(f,constraints,isMilp,list_var);
 		pl_current.configureBinary();
@@ -76,7 +76,7 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 	
 
 	
-	MilpManager(LinearObjectiveFunction f,ArrayList<InternalConstraint> constraints,ArrayList<String> nomi_var,ArrayProblem arrayProb,  MILP father) throws InvalidSessionException, Exception {
+	MilpManager(LinearObjectiveFunction f,ArrayList<InternalConstraint> constraints,ArrayList<String> nomi_var,ArrayProblem arrayProb,  MILP2 father) throws InvalidSessionException, Exception {
 		id=createId(); 
 		pl_current=CreatePLProblem.create(f,constraints,nomi_var,arrayProb,isMilp);  
 		pl_current.configureBinary();
@@ -86,7 +86,7 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 	}
 	
 	
-	MilpManager(Input milp_input,Session session, MILP father) throws InvalidSessionException, Exception {
+	MilpManager(Input milp_input,Session session, MILP2 father) throws InvalidSessionException, Exception {
 		id=createId(); 
 		DataSource milp_data_source=session.createDataSource(milp_input);
 		pl_current=CreatePLProblem.create(milp_data_source,isMilp);
@@ -100,7 +100,7 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 	 * Constructor that accepts a pre-built PLProblem (used for MPS format).
 	 */
 	
-	MilpManager(PLProblem pl_problem, MILP father) throws Exception {
+	MilpManager(PLProblem pl_problem, MILP2 father) throws Exception {
 		id=createId();
 		pl_current=pl_problem;
 		pl_current.configureBinary();
