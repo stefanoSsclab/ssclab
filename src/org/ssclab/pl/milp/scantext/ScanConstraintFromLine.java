@@ -501,7 +501,7 @@ public class ScanConstraintFromLine {
 							if(arraysProb.array_sos[index]!=null) 
 								throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",variabile));
 							arraysProb.array_sos[index]=TYPE_VAR.BINARY;
-							if(typeSos==TYPE_SOS_GROUP.SOS1_BIN) arraysProb.array_bin[index]=1;
+							arraysProb.array_bin[index]=1;
 							group.addVar(variabile.toUpperCase(), index);
 						}
 					}
@@ -517,8 +517,7 @@ public class ScanConstraintFromLine {
 						throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",none_var));
 					
 					arraysProb.array_sos[index]=TYPE_VAR.BINARY;
-					if(typeSos==TYPE_SOS_GROUP.SOS1_BIN || typeSos==TYPE_SOS_GROUP.SOS2_BIN)
-						arraysProb.array_bin[index]=1;
+					arraysProb.array_bin[index]=1;
 					group.addVar(none_var.toUpperCase(), index);
 				}
 			}	

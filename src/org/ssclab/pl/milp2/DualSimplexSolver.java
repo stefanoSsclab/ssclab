@@ -250,8 +250,47 @@ public final class DualSimplexSolver {
         System.arraycopy(model.ub, 0, ub, 0, n);
         System.arraycopy(lb, 0, savedNodeLb, 0, n);
         System.arraycopy(ub, 0, savedNodeUb, 0, n);
+        for (int j = 0; j < n; j++) {
+            if (lb[j] > ub[j] + config.primalTol) {
+                return new LpResult(LpStatus.INFEASIBLE, Double.POSITIVE_INFINITY, null, null, 0);
+            }
+        }
         initAllLogicalBasis();
         return solveInternal(maxIter, true);
+    }
+
+    /**
+     * Finds any primal-feasible solution using zero objective (c = 0), which is
+     * immediately dual-feasible, terminating as soon as primal feasibility is reached
+     * (or proving infeasibility). Evaluates the true objective at the returned point.
+     */
+    public LpResult solveFeasibleOnly(int maxIter) {
+        System.arraycopy(model.lb, 0, lb, 0, n);
+        System.arraycopy(model.ub, 0, ub, 0, n);
+        System.arraycopy(lb, 0, savedNodeLb, 0, n);
+        System.arraycopy(ub, 0, savedNodeUb, 0, n);
+        for (int j = 0; j < n; j++) {
+            if (lb[j] > ub[j] + config.primalTol) {
+                return new LpResult(LpStatus.INFEASIBLE, Double.POSITIVE_INFINITY, null, null, 0);
+            }
+        }
+        Arrays.fill(origCost, 0, totalCols, 0.0);
+        Arrays.fill(cost, 0, totalCols, 0.0);
+        initAllLogicalBasis();
+        LpResult res = solveInternal(maxIter, true);
+
+        System.arraycopy(model.obj, 0, origCost, 0, n);
+        Arrays.fill(origCost, n, totalCols, 0.0);
+        System.arraycopy(origCost, 0, cost, 0, totalCols);
+
+        if (res.status == LpStatus.OPTIMAL && res.primalValues != null) {
+            double trueObj = model.objOffset;
+            for (int j = 0; j < n; j++) {
+                trueObj += model.obj[j] * res.primalValues[j];
+            }
+            return new LpResult(LpStatus.OPTIMAL, trueObj, res.primalValues, res.basis, res.iterations);
+        }
+        return res;
     }
 
     /**

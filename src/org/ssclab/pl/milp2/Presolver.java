@@ -2,6 +2,7 @@ package org.ssclab.pl.milp2;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -644,8 +645,19 @@ public final class Presolver {
 
         PostsolveMap postMap = new PostsolveMap(n, pVars, origToPresolved, presolvedToOrig, fixedVal);
 
-        ConflictGraph conflictGraph = extractConflicts(presolvedModel, pTol);
-        Map<Integer, VubInfo> vubMap = extractVubs(presolvedModel);
+        boolean hasBinary = false;
+        for (int pj = 0; pj < pVars; pj++) {
+            if (presolvedModel.varType[pj] == MipModel.VAR_BINARY) {
+                hasBinary = true;
+                break;
+            }
+        }
+        ConflictGraph conflictGraph = hasBinary
+                ? extractConflicts(presolvedModel, pTol)
+                : new ConflictGraph(pVars);
+        Map<Integer, VubInfo> vubMap = hasBinary
+                ? extractVubs(presolvedModel)
+                : Collections.<Integer, VubInfo>emptyMap();
 
         stats.presolveRowsAfter = pRows;
         stats.presolveColsAfter = pVars;
