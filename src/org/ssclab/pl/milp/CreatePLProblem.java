@@ -1,9 +1,12 @@
 package org.ssclab.pl.milp;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
 import java.util.logging.Level;
@@ -14,6 +17,7 @@ import org.ssclab.i18n.RB;
 import org.ssclab.log.SscLevel;
 import org.ssclab.log.SscLogger;
 import org.ssclab.pl.milp.InternalConstraint.TYPE_CONSTR;
+import org.ssclab.pl.milp.SosGroup.TYPE_SOS_GROUP;
 import org.ssclab.pl.milp.Variable.TYPE_VAR;
 
  final class CreatePLProblem implements Costant  {
@@ -138,6 +142,7 @@ import org.ssclab.pl.milp.Variable.TYPE_VAR;
 		 ConsType rel=null;
 		 double double_b=0.0;
 		 double[] Aj=null;
+		 ArrayList<SosRowSpec> sosSpecs = new ArrayList<SosRowSpec>();
 		 
 		 for(Constraint constraint:constraints) {
 
@@ -242,8 +247,14 @@ import org.ssclab.pl.milp.Variable.TYPE_VAR;
 					 }
 				 }
 			 }
+			 else if(rel.isSos()) {
+				 exist_integer_var = true;
+				 if(!isMilp) throw new LPException(RB.getString("it.ssc.pl.milp.CreateMilpProblem.msg5"));
+				 sosSpecs.add(new SosRowSpec(consTypeToSosType(rel), constraint.getAj()));
+			 }
 		 }
 		 
+		 applySosGroups(lp_original, sosSpecs);
 		 lp_original.configureFree();
 		 
 		 if(isMilp && !exist_integer_var) logger.log(SscLevel.WARNING,RB.getString("it.ssc.pl.milp.CreateMilpProblem.msg15"));
@@ -263,6 +274,7 @@ import org.ssclab.pl.milp.Variable.TYPE_VAR;
 		boolean is_set_row_binary=false;
 		boolean is_set_row_integer=false;
 		boolean is_set_row_semicont=false;
+		ArrayList<SosRowSpec> sosSpecs = new ArrayList<SosRowSpec>();
 		
 		int N=0;
 		int num_col_datasource=lp_data_source.getNumColunm();
@@ -437,12 +449,28 @@ import org.ssclab.pl.milp.Variable.TYPE_VAR;
 					}
 				}
 			}
+			else if(parseSosType(type, true) != null) {
+				if(!isMilp) throw new LPException(RB.getString("it.ssc.pl.milp.CreateMilpProblem.msg5"));
+				exist_integer_var=true;
+				TYPE_SOS_GROUP sosType = parseSosType(type, true);
+				double[] weights = new double[N];
+				for(int _a=0,_j=0;_a<num_col_datasource; _a++)  {
+					String name=lp_data_source.getNameColunm(_a);
+					if(!(name.equalsIgnoreCase("NAME_CONST") || name.equalsIgnoreCase("TYPE") || name.equalsIgnoreCase("RHS"))) {
+						Double w = lp_data_source.getDouble(_a);
+						weights[_j] = (w == null) ? 0.0 : w.doubleValue();
+						_j++;
+					}
+				}
+				sosSpecs.add(new SosRowSpec(sosType, weights));
+			}
 			else {
 				throw new LPException(RB.getString("it.ssc.pl.milp.CreateMilpProblem.msg26")+type); 
 			}
 		}
 		lp_data_source.close();
 		
+		applySosGroups(pl_original, sosSpecs);
 		//verifica se upper > lower e setta le variabili se free
 		pl_original.configureFree();
 		
@@ -454,7 +482,7 @@ import org.ssclab.pl.milp.Variable.TYPE_VAR;
 	
 	
 	protected static PLProblem createFromSparse(DataSource source_sparse,boolean isMilp) throws DataSourceException, Exception {
-		HashMap<String,String> hash_row_type=new HashMap<String,String>(); 
+		LinkedHashMap<String,String> hash_row_type=new LinkedHashMap<String,String>(); 
 		HashMap<String,HashMap<String, Double>> hash_row_col=new HashMap<String,HashMap<String, Double>>(); 
 		TreeSet<String> tree_col=new TreeSet<String>();
 		
@@ -492,15 +520,16 @@ import org.ssclab.pl.milp.Variable.TYPE_VAR;
 			String type=source_sparse.getString("TYPE");
 			if(type!=null) {
 				type=type.toUpperCase();
+				TYPE_SOS_GROUP sosType = parseSosType(type, true);
 				if(!(type.equals(MAX)   || type.equals(MIN)    || type.equals(GE)      || 
 					 type.equals(LE)    || type.equals(EQ)     || type.equals(UPPER)   || 
 					 type.equals(LOWER) || type.equals(BINARY) || type.equals(INTEGER) || 
-					 type.equals(SEMICONT) )) { 
+					 type.equals(SEMICONT) || sosType != null )) { 
 					
 					 throw new LPException(RB.getString("it.ssc.pl.milp.CreateMilpProblem.msg26")+type);	
 				}
 				
-				if(type.equalsIgnoreCase(BINARY) || type.equalsIgnoreCase(INTEGER) || type.equalsIgnoreCase(SEMICONT)) {
+				if(type.equalsIgnoreCase(BINARY) || type.equalsIgnoreCase(INTEGER) || type.equalsIgnoreCase(SEMICONT) || sosType != null) {
 					if(!isMilp) throw new LPException(RB.getString("it.ssc.pl.milp.CreateMilpProblem.msg5"));
 				}	
 				
@@ -720,6 +749,26 @@ import org.ssclab.pl.milp.Variable.TYPE_VAR;
 				}
 			}
 		}	
+
+		ArrayList<SosRowSpec> sosSpecs = new ArrayList<SosRowSpec>();
+		for(Map.Entry<String, String> entry : hash_row_type.entrySet()) {
+			TYPE_SOS_GROUP sosType = parseSosType(entry.getValue(), true);
+			if(sosType != null) {
+				double[] weights = new double[N];
+				HashMap<String, Double> colVals = hash_row_col.get(entry.getKey());
+				if(colVals != null) {
+					for(Map.Entry<String, Double> cv : colVals.entrySet()) {
+						String col = cv.getKey();
+						if(!col.equals("RHS")) {
+							Double w = cv.getValue();
+							weights[link_name_index.get(col)] = (w == null) ? 0.0 : w.doubleValue();
+						}
+					}
+				}
+				sosSpecs.add(new SosRowSpec(sosType, weights));
+			}
+		}
+		applySosGroups(lp_original, sosSpecs);
 		lp_original.configureFree();
 		return lp_original;
 	}
@@ -915,5 +964,139 @@ import org.ssclab.pl.milp.Variable.TYPE_VAR;
 
 		lp.configureFree();
 		return lp;
+	}
+
+	private static final class SosRowSpec {
+		final TYPE_SOS_GROUP type;
+		final double[] weights;
+
+		SosRowSpec(TYPE_SOS_GROUP type, double[] weights) {
+			this.type = type;
+			this.weights = weights;
+		}
+	}
+
+	private static final class SosMember {
+		final int index;
+		final double weight;
+
+		SosMember(int index, double weight) {
+			this.index = index;
+			this.weight = weight;
+		}
+	}
+
+	private static TYPE_SOS_GROUP parseSosType(String raw, boolean allowUnderscore) {
+		if (raw == null) return null;
+		String s = raw.trim().toUpperCase();
+		if (SOS1.equals(s)) return TYPE_SOS_GROUP.SOS1;
+		if (SOS1_BIN.equals(s)) return TYPE_SOS_GROUP.SOS1_BIN;
+		if (SOS1_BIN_FORCE.equals(s)) return TYPE_SOS_GROUP.SOS1_BIN_FORCE;
+		if (SOS1_INT.equals(s)) return TYPE_SOS_GROUP.SOS1_INT;
+		if (SOS2.equals(s)) return TYPE_SOS_GROUP.SOS2;
+		if (SOS2_BIN.equals(s)) return TYPE_SOS_GROUP.SOS2_BIN;
+		if (SOS2_BIN_FORCE.equals(s)) return TYPE_SOS_GROUP.SOS2_BIN_FORCE;
+		if (SOS2_INT.equals(s)) return TYPE_SOS_GROUP.SOS2_INT;
+		if (allowUnderscore) {
+			if ("SOS1_BIN".equals(s)) return TYPE_SOS_GROUP.SOS1_BIN;
+			if ("SOS1_BIN_FORCE".equals(s)) return TYPE_SOS_GROUP.SOS1_BIN_FORCE;
+			if ("SOS1_INT".equals(s)) return TYPE_SOS_GROUP.SOS1_INT;
+			if ("SOS2_BIN".equals(s)) return TYPE_SOS_GROUP.SOS2_BIN;
+			if ("SOS2_BIN_FORCE".equals(s)) return TYPE_SOS_GROUP.SOS2_BIN_FORCE;
+			if ("SOS2_INT".equals(s)) return TYPE_SOS_GROUP.SOS2_INT;
+		}
+		return null;
+	}
+
+	private static TYPE_SOS_GROUP consTypeToSosType(ConsType rel) {
+		switch (rel) {
+			case SOS1: return TYPE_SOS_GROUP.SOS1;
+			case SOS1_BIN: return TYPE_SOS_GROUP.SOS1_BIN;
+			case SOS1_BIN_FORCE: return TYPE_SOS_GROUP.SOS1_BIN_FORCE;
+			case SOS1_INT: return TYPE_SOS_GROUP.SOS1_INT;
+			case SOS2: return TYPE_SOS_GROUP.SOS2;
+			case SOS2_BIN: return TYPE_SOS_GROUP.SOS2_BIN;
+			case SOS2_BIN_FORCE: return TYPE_SOS_GROUP.SOS2_BIN_FORCE;
+			case SOS2_INT: return TYPE_SOS_GROUP.SOS2_INT;
+			default: return null;
+		}
+	}
+
+	private static void applySosGroups(PLProblem pl, List<SosRowSpec> sosSpecs) throws LPException {
+		if (sosSpecs == null || sosSpecs.isEmpty()) {
+			return;
+		}
+		int n = pl.getVariables().length;
+		boolean[] inSos = new boolean[n];
+		ArrayList<SosGroup> groups = new ArrayList<SosGroup>();
+
+		for (SosRowSpec spec : sosSpecs) {
+			TYPE_SOS_GROUP type = spec.type;
+			double[] weights = spec.weights;
+			List<SosMember> members = new ArrayList<SosMember>();
+
+			for (int j = 0; j < n; j++) {
+				double w = weights[j];
+				if (Double.isNaN(w) || w == 0.0) {
+					continue;
+				}
+				if (w < 0.0) {
+					throw new LPException("SOS weight/order must be positive (> 0) for variable " + pl.getVar(j).getName());
+				}
+				if (inSos[j]) {
+					throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14", pl.getVar(j).getName()));
+				}
+				members.add(new SosMember(j, w));
+			}
+
+			boolean isSos1 = (type == TYPE_SOS_GROUP.SOS1 || type == TYPE_SOS_GROUP.SOS1_BIN
+					|| type == TYPE_SOS_GROUP.SOS1_BIN_FORCE || type == TYPE_SOS_GROUP.SOS1_INT);
+			if (isSos1) {
+				if (members.size() < 2) {
+					throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg19"));
+				}
+			} else {
+				if (members.size() < 3) {
+					throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg20"));
+				}
+			}
+
+			Collections.sort(members, new Comparator<SosMember>() {
+				@Override
+				public int compare(SosMember a, SosMember b) {
+					return Double.compare(a.weight, b.weight);
+				}
+			});
+
+			boolean isBinSos = (type == TYPE_SOS_GROUP.SOS1_BIN || type == TYPE_SOS_GROUP.SOS1_BIN_FORCE
+					|| type == TYPE_SOS_GROUP.SOS2_BIN || type == TYPE_SOS_GROUP.SOS2_BIN_FORCE);
+			boolean isIntSos = (type == TYPE_SOS_GROUP.SOS1_INT || type == TYPE_SOS_GROUP.SOS2_INT);
+
+			SosGroup group = new SosGroup(type);
+			for (SosMember m : members) {
+				inSos[m.index] = true;
+				Var xj = pl.getVar(m.index);
+				if (isBinSos) {
+					if (xj.getType() == TYPE_VAR.INTEGER) {
+						throw new LPException(RB.format("it.ssc.pl.milp.CreateMilpProblem.msg10", xj.getName()));
+					}
+					if (xj.isSemicon()) {
+						throw new LPException(RB.format("it.ssc.pl.milp.CreateMilpProblem.msg11", xj.getName()));
+					}
+					xj.setType(TYPE_VAR.BINARY);
+				} else if (isIntSos) {
+					if (xj.getType() == TYPE_VAR.BINARY) {
+						throw new LPException(RB.format("it.ssc.pl.milp.CreateMilpProblem.msg9", xj.getName()));
+					}
+					xj.setType(TYPE_VAR.INTEGER);
+				}
+				group.addVar(xj.getName(), m.index);
+			}
+			groups.add(group);
+		}
+
+		if (!groups.isEmpty()) {
+			pl.setSosGroup(groups);
+		}
 	}
 }

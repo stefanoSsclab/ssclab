@@ -7,10 +7,13 @@ import java.io.BufferedReader;
 import java.util.ArrayList;
 
 import jakarta.json.Json;
+import jakarta.json.JsonArray;
 import jakarta.json.JsonObject;
+import jakarta.json.JsonString;
 import jakarta.json.JsonValue;
 import jakarta.json.stream.JsonParser;
 
+import org.ssclab.i18n.RB;
 import org.ssclab.pl.milp.ConsType;
 import org.ssclab.pl.milp.Constraint;
 import org.ssclab.pl.milp.LPException;
@@ -63,7 +66,7 @@ public class ScanConstraintFromJson {
 								
 								double value;
 								for (String key : coef.keySet()) {
-									int index=nomi_var.indexOf(key);
+									int index=nomi_var.indexOf(key.toUpperCase());
 									value=coef.getJsonNumber(key).doubleValue();
 									Ai[index]=value;	
 								}
@@ -160,7 +163,63 @@ public class ScanConstraintFromJson {
 					constraints.add(new Constraint(binary, ConsType.BIN, Double.NaN));
 				}
 			}
+			else if (event == KEY_NAME && parser.getString().toUpperCase().equals("SOS")) {
+				if (parser.next() == START_ARRAY) {
+					cs: while (parser.hasNext()) {
+						event = parser.next();
+						if (event == START_OBJECT) {
+							JsonValue jval = parser.getValue();
+							if (jval.getValueType() == JsonValue.ValueType.OBJECT) {
+								JsonObject sosObj = jval.asJsonObject();
+								String rawType = sosObj.getString("type").trim().toUpperCase();
+								ConsType sosRel = mapJsonSosType(rawType);
+								if (sosRel == null) {
+									throw new ParseException("Invalid SOS type: " + rawType);
+								}
+								String sosName = null;
+								if (sosObj.containsKey("name") && !sosObj.isNull("name")) {
+									sosName = sosObj.getString("name");
+								}
+								JsonArray varsArr = sosObj.getJsonArray("variables");
+								double[] weights = new double[dimension];
+								double order = 1.0;
+								for (JsonValue item : varsArr) {
+									String varName = ((JsonString) item).getString().trim();
+									int index = nomi_var.indexOf(varName.toUpperCase());
+									if (index < 0) {
+										throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg15", varName));
+									}
+									if (weights[index] > 0.0) {
+										throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14", varName));
+									}
+									weights[index] = order;
+									order += 1.0;
+								}
+								if (sosName == null || sosName.trim().isEmpty()) {
+									constraints.add(new Constraint(weights, sosRel, Double.NaN));
+								} else {
+									constraints.add(new Constraint(weights, sosRel, Double.NaN, sosName));
+								}
+							}
+						} else {
+							break cs;
+						}
+					}
+				}
+			}
 		}
 		parser.close();
+	}
+
+	private static ConsType mapJsonSosType(String rawUpper) {
+		if ("SOS1".equals(rawUpper)) return ConsType.SOS1;
+		if ("SOS1:BIN".equals(rawUpper)) return ConsType.SOS1_BIN;
+		if ("SOS1:BIN:FORCE".equals(rawUpper)) return ConsType.SOS1_BIN_FORCE;
+		if ("SOS1:INT".equals(rawUpper)) return ConsType.SOS1_INT;
+		if ("SOS2".equals(rawUpper)) return ConsType.SOS2;
+		if ("SOS2:BIN".equals(rawUpper)) return ConsType.SOS2_BIN;
+		if ("SOS2:BIN:FORCE".equals(rawUpper)) return ConsType.SOS2_BIN_FORCE;
+		if ("SOS2:INT".equals(rawUpper)) return ConsType.SOS2_INT;
+		return null;
 	}
 }

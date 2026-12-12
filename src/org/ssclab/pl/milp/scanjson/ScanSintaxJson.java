@@ -5,9 +5,13 @@ import static jakarta.json.stream.JsonParser.Event.*;
 
 import java.io.BufferedReader;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import jakarta.json.Json;
+import jakarta.json.JsonArray;
 import jakarta.json.JsonObject;
+import jakarta.json.JsonString;
 import jakarta.json.JsonValue;
 import jakarta.json.stream.JsonParser;
 import org.ssclab.i18n.RB;
@@ -144,28 +148,61 @@ public class ScanSintaxJson {
 					}
 				}
 			}
-			/*
 			else if (event == KEY_NAME && parser.getString().toUpperCase().equals("SOS")) {
-				System.out.println("entrato");
-				if (parser.next() == START_OBJECT) {
-					JsonValue jval=null;
-					JsonObject jsonObject=null;
-					List listOptionsSos =Arrays.asList( new String[]{"SOS1","SOS2","SOS1-BIN","SOS2-BIN","SOS1-INT","SOS2-INT","SOS1-BIN-FORCE","SOS2-BIN-FORCE"});
-					cs: while (parser.hasNext()) {
-						if ((event = parser.next()) == KEY_NAME) {
-							String key=parser.getString();
-							System.out.println("entrato:"+key);
-							if(!listOptionsSos.contains(key.toUpperCase())) 
-								throw new ParseException("nON TROVATA CHIAVE CORRETTA:"+key );
-						 
-						} 
-						else {
-							break cs;
+				if (parser.next() != START_ARRAY) {
+					throw new ParseException("The 'sos' section must be a JSON array.");
+				}
+				List<String> validSosTypes = Arrays.asList(
+						"SOS1", "SOS2",
+						"SOS1:BIN", "SOS2:BIN",
+						"SOS1:INT", "SOS2:INT",
+						"SOS1:BIN:FORCE", "SOS2:BIN:FORCE");
+				cs: while (parser.hasNext()) {
+					event = parser.next();
+					if (event == START_OBJECT) {
+						JsonValue jval = parser.getValue();
+						if (jval.getValueType() == JsonValue.ValueType.OBJECT) {
+							JsonObject sosObj = jval.asJsonObject();
+							if (!sosObj.containsKey("type") || !sosObj.containsKey("variables")) {
+								throw new ParseException("Each SOS object must contain 'type' and 'variables': " + jval);
+							}
+							for (String k : sosObj.keySet()) {
+								if (!k.equals("type") && !k.equals("variables") && !k.equals("name")) {
+									throw new ParseException("Invalid key '" + k + "' in SOS object: " + jval);
+								}
+							}
+							if (sosObj.get("type").getValueType() != JsonValue.ValueType.STRING) {
+								throw new ParseException("The 'type' property in SOS object must be a string: " + jval);
+							}
+							String sosType = sosObj.getString("type").trim().toUpperCase();
+							if (!validSosTypes.contains(sosType)) {
+								throw new ParseException("Invalid SOS type '" + sosObj.getString("type")
+										+ "'. Allowed values: sos1, sos2, sos1:bin, sos2:bin, sos1:int, sos2:int, sos1:bin:force, sos2:bin:force");
+							}
+							if (sosObj.get("variables").getValueType() != JsonValue.ValueType.ARRAY) {
+								throw new ParseException("The 'variables' property in SOS object must be an array: " + jval);
+							}
+							JsonArray varsArr = sosObj.getJsonArray("variables");
+							for (JsonValue item : varsArr) {
+								if (item.getValueType() != JsonValue.ValueType.STRING) {
+									throw new ParseException("SOS variable names must be strings: " + jval);
+								}
+								String vName = ((JsonString) item).getString().trim();
+								if (vName.isEmpty()) {
+									throw new ParseException("Empty variable name in SOS declaration: " + jval);
+								}
+								if (!listNomiVarWithType.contains(vName.toUpperCase())) {
+									listNomiVarWithType.add(vName.toUpperCase());
+								}
+							}
 						}
+					} else if (event == END_ARRAY) {
+						break cs;
+					} else {
+						throw new ParseException("Each element of the 'sos' array must be a JSON object.");
 					}
 				}
 			}
-			*/
 		}
 		parser.close();
 	}

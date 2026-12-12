@@ -193,9 +193,11 @@ public final class LP {
         DataSource dataSource = session.createDataSource(input);
         if (format == FormatType.SPARSE) {
             this.originalProblem = CreatePLProblem.createFromSparse(dataSource, false);
-        } else if (format == FormatType.COEFF) {
+        } 
+        else if (format == FormatType.COEFF) {
             this.originalProblem = CreatePLProblem.create(dataSource, false);
-        } else {
+        } 
+        else {
             throw new LPException("Unsupported FormatType for Input constructor: " + format);
         }
         this.target = originalProblem.getTarget_fo();
@@ -210,9 +212,11 @@ public final class LP {
             DataSource dataSource = session.createDataSource(input);
             if (format == FormatType.SPARSE) {
                 this.originalProblem = CreatePLProblem.createFromSparse(dataSource, false);
-            } else if (format == FormatType.COEFF) {
+            } 
+            else if (format == FormatType.COEFF) {
                 this.originalProblem = CreatePLProblem.create(dataSource, false);
-            } else {
+            } 
+            else {
                 throw new LPException("Unsupported FormatType for Input constructor: " + format);
             }
             this.target = originalProblem.getTarget_fo();
@@ -230,7 +234,8 @@ public final class LP {
             DataSource dataSource = session.createDataSource(input);
             this.originalProblem = CreatePLProblem.create(dataSource, false);
             this.target = originalProblem.getTarget_fo();
-        } finally {
+        } 
+        finally {
             session.close();
         }
     }

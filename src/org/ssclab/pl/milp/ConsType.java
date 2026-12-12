@@ -40,7 +40,47 @@ public enum  ConsType {
 	/**
 	 * To define semicontinuous variables
 	 */
-	SEMICONT("semicont");
+	SEMICONT("semicont"),
+	/**
+	 * To define a Special Ordered Set of type 1 (SOS1)
+	 */
+	SOS1("sos1"),
+	/**
+	 * To define a binary Special Ordered Set of type 1 (SOS1:BIN)
+	 */
+	SOS1_BIN("sos1:bin"),
+	/**
+	 * To define a forced binary Special Ordered Set of type 1 (SOS1:BIN:FORCE)
+	 */
+	SOS1_BIN_FORCE("sos1:bin:force"),
+	/**
+	 * To define an integer Special Ordered Set of type 1 (SOS1:INT)
+	 */
+	SOS1_INT("sos1:int"),
+	/**
+	 * To define a Special Ordered Set of type 2 (SOS2)
+	 */
+	SOS2("sos2"),
+	/**
+	 * To define a binary Special Ordered Set of type 2 (SOS2:BIN)
+	 */
+	SOS2_BIN("sos2:bin"),
+	/**
+	 * To define a forced binary Special Ordered Set of type 2 (SOS2:BIN:FORCE)
+	 */
+	SOS2_BIN_FORCE("sos2:bin:force"),
+	/**
+	 * To define an integer Special Ordered Set of type 2 (SOS2:INT)
+	 */
+	SOS2_INT("sos2:int");
+
+	/**
+	 * @return {@code true} if this relation type represents an SOS1 or SOS2 group declaration.
+	 */
+	public boolean isSos() {
+		return this == SOS1 || this == SOS1_BIN || this == SOS1_BIN_FORCE || this == SOS1_INT
+				|| this == SOS2 || this == SOS2_BIN || this == SOS2_BIN_FORCE || this == SOS2_INT;
+	}
 	
 	/**
      * Constructor for ConsType enumeration.

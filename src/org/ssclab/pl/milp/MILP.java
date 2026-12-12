@@ -89,7 +89,8 @@ public final class MILP {
             ScanFoFromLine foFromString = new ScanFoFromLine(lineFo, listVar);
             fo = foFromString.getFOFunction();
             scanConst = new ScanConstraintFromLine(br, listVar);
-        } finally {
+        } 
+        finally {
             if (br != null) {
                 br.close();
             }
