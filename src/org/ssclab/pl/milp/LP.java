@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Objects;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -54,6 +55,7 @@ public final class LP {
     private boolean isJustTakeFeasibleSolution = false;
     private SolutionType typeSolution;
     private Solution solutionPl;
+    private DualSolution dualSolutionPl;
     private String title;
 
     static {
@@ -68,6 +70,7 @@ public final class LP {
      * Constructor for use with the problem statement in text format stored in a String.
      */
     public LP(String pl_text) throws Exception {
+        Objects.requireNonNull(pl_text, "pl_text must not be null");
         BufferedReader br = null;
         ScanConstraintFromLine scanConst;
         ArrayList<String> listVar;
@@ -99,6 +102,7 @@ public final class LP {
      * Constructor for use with the problem statement in MPS format stored in a String.
      */
     public LP(String mps_input, FormatType format) throws Exception {
+        Objects.requireNonNull(mps_input, "mps_input must not be null");
         if (format != FormatType.MPS) {
             throw new LPException("FormatType must be MPS for this constructor");
         }
@@ -110,6 +114,7 @@ public final class LP {
      * Constructor for use with the problem statement in MPS format stored in a file.
      */
     public LP(Path path, FormatType format) throws Exception {
+        Objects.requireNonNull(path, "path must not be null");
         if (format != FormatType.MPS) {
             throw new LPException("FormatType must be MPS for this constructor");
         }
@@ -137,6 +142,7 @@ public final class LP {
      * Constructor for use with the problem statement in text format stored in an external file.
      */
     public LP(Path path) throws Exception {
+        Objects.requireNonNull(path, "path must not be null");
         BufferedReader br = null;
         ScanConstraintFromLine scanConst;
         ArrayList<String> listVar;
@@ -168,6 +174,7 @@ public final class LP {
      * Constructor of an LP2 object for solving problems expressed in matrix format.
      */
     public LP(LinearObjectiveFunction fo, ArrayList<Constraint> constraints) throws Exception {
+        Objects.requireNonNull(fo, "LinearObjectiveFunction must not be null");
         if (constraints == null) {
             throw new LPException(RB.getString("it.ssc.pl.milp.LP.msg13"));
         }
@@ -179,6 +186,7 @@ public final class LP {
      * Constructor of an LP2 object for solving problems expressed in matrix format.
      */
     public LP(LinearObjectiveFunction fo, ListConstraints constraints) throws Exception {
+        Objects.requireNonNull(fo, "LinearObjectiveFunction must not be null");
         if (constraints == null) {
             throw new LPException(RB.getString("it.ssc.pl.milp.LP.msg13"));
         }
@@ -190,6 +198,8 @@ public final class LP {
      * Constructor of an LP2 object for solving problems expressed in sparse or coefficient format.
      */
     public LP(Input input, Session session, FormatType format) throws Exception {
+        Objects.requireNonNull(input, "Input must not be null");
+        Objects.requireNonNull(session, "Session must not be null");
         DataSource dataSource = session.createDataSource(input);
         if (format == FormatType.SPARSE) {
             this.originalProblem = CreatePLProblem.createFromSparse(dataSource, false);
@@ -207,6 +217,7 @@ public final class LP {
      * Constructor of an LP2 object for solving problems expressed in sparse or coefficient format.
      */
     public LP(Input input, FormatType format) throws Exception {
+        Objects.requireNonNull(input, "Input must not be null");
         Session session = Context.createNewSession();
         try {
             DataSource dataSource = session.createDataSource(input);
@@ -229,6 +240,7 @@ public final class LP {
      * Constructor of an LP2 object for solving problems expressed in coefficient format.
      */
     public LP(Input input) throws Exception {
+        Objects.requireNonNull(input, "Input must not be null");
         Session session = Context.createNewSession();
         try {
             DataSource dataSource = session.createDataSource(input);
@@ -244,6 +256,8 @@ public final class LP {
      * Constructor of an LP2 object for solving problems expressed in coefficient format.
      */
     public LP(Input input, Session session) throws Exception {
+        Objects.requireNonNull(input, "Input must not be null");
+        Objects.requireNonNull(session, "Session must not be null");
         DataSource dataSource = session.createDataSource(input);
         this.originalProblem = CreatePLProblem.create(dataSource, false);
         this.target = originalProblem.getTarget_fo();
@@ -253,6 +267,7 @@ public final class LP {
      * Constructor of an LP2 object for solving problems formulated in JSON format.
      */
     public LP(JsonProblem pl_json) throws Exception {
+        Objects.requireNonNull(pl_json, "JsonProblem must not be null");
         BufferedReader br = null;
         ArrayList<String> listVar;
         LinearObjectiveFunction fo;
@@ -280,12 +295,12 @@ public final class LP {
     }
 
     public LP setEpsilon(EPSILON epsilon) {
-        this.epsilons.epsilon = epsilon;
+        this.epsilons.epsilon = Objects.requireNonNull(epsilon, "epsilon must not be null");
         return this;
     }
 
     public LP setCEpsilon(EPSILON epsilon) {
-        this.epsilons.cepsilon = epsilon;
+        this.epsilons.cepsilon = Objects.requireNonNull(epsilon, "cepsilon must not be null");
         return this;
     }
 
@@ -320,6 +335,7 @@ public final class LP {
 
         long start = System.currentTimeMillis();
         this.solutionPl = null;
+        this.dualSolutionPl = null;
         this.typeSolution = SolutionType.VUOTUM;
 
         int maxIter = (numMaxIteration > Integer.MAX_VALUE) ? Integer.MAX_VALUE : (int) numMaxIteration;
@@ -335,6 +351,14 @@ public final class LP {
                 && outcome.solutionValues != null) {
             this.solutionPl = new MILP2Solution(
                     typeSolution, originalProblem, outcome.solutionValues, isJustTakeFeasibleSolution);
+            if (typeSolution == SolutionType.OPTIMUM
+                    && !isJustTakeFeasibleSolution
+                    && outcome.dualValues != null
+                    && outcome.reducedCosts != null) {
+                this.dualSolutionPl = new DualSolutionImpl(
+                        typeSolution, originalProblem, outcome.solutionValues,
+                        outcome.dualValues, outcome.reducedCosts);
+            }
         }
 
         if (typeSolution == SolutionType.MAX_ITERATIUM) {
@@ -386,14 +410,30 @@ public final class LP {
 
     public Solution getSolution() throws SimplexException {
         if (this.solutionPl == null) {
-            throw new SimplexException(RB.getString("it.ssc.pl.milp.LP.msg10"));
+            throw new SolutionNotAvailableException(RB.getString("it.ssc.pl.milp.LP.msg10"));
         }
         return this.solutionPl;
     }
 
+    /**
+     * Returns the optimal dual solution expressed in the coordinate space of the
+     * original primal LP formulation (shadow prices, reduced costs, and dual objective value).
+     *
+     * @return the {@link DualSolution} associated with the optimal primal solution
+     * @throws SimplexException (specifically {@link SolutionNotAvailableException}) if no optimal
+     *         dual solution is available (e.g. problem not solved, infeasible, unbounded,
+     *         iteration limit reached, or solved in feasible-only mode)
+     */
+    public DualSolution getDualSolution() throws SimplexException {
+        if (this.dualSolutionPl == null) {
+            throw new SolutionNotAvailableException(RB.getString("it.ssc.pl.milp.LP.msg10"));
+        }
+        return this.dualSolutionPl;
+    }
+
     public double[] getValuesSolution() throws SimplexException {
         if (this.solutionPl == null) {
-            throw new SimplexException(RB.getString("it.ssc.pl.milp.LP.msg10"));
+            throw new SolutionNotAvailableException(RB.getString("it.ssc.pl.milp.LP.msg10"));
         }
         return this.solutionPl.getValuesSolution();
     }
@@ -450,7 +490,7 @@ public final class LP {
         if (this.typeSolution == SolutionType.OPTIMAL || this.typeSolution == SolutionType.FEASIBLE) {
             solution = new Solution[] { this.getSolution() };
         }
-        return new JsonSolution(this.meta, this.target, typeSolution, solution, option);
+        return new JsonSolution(this.meta, this.target, typeSolution, solution, this.dualSolutionPl, option);
     }
 
     public GoalType getGoalType() {

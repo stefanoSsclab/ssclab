@@ -80,11 +80,7 @@
 					<compilerArgs>
 						<arg>-Xlint:unchecked</arg>
 					</compilerArgs>
-					<excludes>
-						<exclude>xample/**</exclude>
-						<exclude>xdemo/**</exclude>
-						<exclude>test/**</exclude>
-					</excludes>
+				
 				</configuration>
 			</plugin>
 			
@@ -98,16 +94,7 @@
 						<goals>
 							<goal>jar</goal>
 						</goals>
-						<configuration>
-							<excludes>
-								
-								<exclude>xample/**</exclude>
-								<exclude>xdemo/**</exclude>
-								<exclude>test/**</exclude>
-								<!--
-								-->
-							</excludes>
-						</configuration>
+						
 					</execution>
 				</executions>
 			</plugin>

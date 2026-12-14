@@ -20,14 +20,24 @@ public final class Presolver {
         public final int[] origToPresolved; // -1 if fixed/eliminated
         public final int[] presolvedToOrig;
         public final double[] origFixedValues; // valid when origToPresolved[j] == -1
+        public final int origNumRows;
+        public final int[] presolvedRowToOrig; // length presolvedNumRows, maps presolved row -> original row index
 
         public PostsolveMap(int origNumVars, int presolvedNumVars,
                 int[] origToPresolved, int[] presolvedToOrig, double[] origFixedValues) {
+            this(origNumVars, presolvedNumVars, origToPresolved, presolvedToOrig, origFixedValues, 0, null);
+        }
+
+        public PostsolveMap(int origNumVars, int presolvedNumVars,
+                int[] origToPresolved, int[] presolvedToOrig, double[] origFixedValues,
+                int origNumRows, int[] presolvedRowToOrig) {
             this.origNumVars = origNumVars;
             this.presolvedNumVars = presolvedNumVars;
             this.origToPresolved = origToPresolved;
             this.presolvedToOrig = presolvedToOrig;
             this.origFixedValues = origFixedValues;
+            this.origNumRows = origNumRows;
+            this.presolvedRowToOrig = presolvedRowToOrig;
         }
 
         public double[] unmapSolution(double[] presolvedX) {
@@ -612,6 +622,7 @@ public final class Presolver {
         double[][] pRowVals = new double[pRows][];
         double[] pRowLhs = new double[pRows];
         double[] pRowRhs = new double[pRows];
+        int[] presolvedRowToOrig = new int[pRows];
         int ri = 0;
         for (int i = 0; i < m; i++) {
             if (!rowActive[i]) {
@@ -626,6 +637,7 @@ public final class Presolver {
             pRowVals[ri] = rVals[i];
             pRowLhs[ri] = rLhs[i];
             pRowRhs[ri] = rRhs[i];
+            presolvedRowToOrig[ri] = i;
             ri++;
         }
 
@@ -643,7 +655,7 @@ public final class Presolver {
                 pVars, pRows, orig.maximize, pObj, objOffset, pLb, pUb, pType,
                 pSemi, pSemiLb, pSemiUb, pNames, pRowCols, pRowVals, pRowLhs, pRowRhs, pSos);
 
-        PostsolveMap postMap = new PostsolveMap(n, pVars, origToPresolved, presolvedToOrig, fixedVal);
+        PostsolveMap postMap = new PostsolveMap(n, pVars, origToPresolved, presolvedToOrig, fixedVal, m, presolvedRowToOrig);
 
         boolean hasBinary = false;
         for (int pj = 0; pj < pVars; pj++) {

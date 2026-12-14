@@ -187,10 +187,10 @@ public class ScanConstraintFromJson {
 									String varName = ((JsonString) item).getString().trim();
 									int index = nomi_var.indexOf(varName.toUpperCase());
 									if (index < 0) {
-										throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg15", varName));
+										throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg15", varName));
 									}
 									if (weights[index] > 0.0) {
-										throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14", varName));
+										throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14", varName));
 									}
 									weights[index] = order;
 									order += 1.0;

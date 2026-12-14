@@ -14,6 +14,8 @@ public final class LpSolver {
     public static final class LpOutcome {
         public final SolutionType status;
         public final double[] solutionValues;
+        public final double[] dualValues;
+        public final double[] reducedCosts;
         public final int iterations;
         public final double meanError;
         public final double maxError;
@@ -28,8 +30,23 @@ public final class LpSolver {
                 double maxError,
                 boolean scaled,
                 SolverStats stats) {
+            this(status, solutionValues, null, null, iterations, meanError, maxError, scaled, stats);
+        }
+
+        public LpOutcome(
+                SolutionType status,
+                double[] solutionValues,
+                double[] dualValues,
+                double[] reducedCosts,
+                int iterations,
+                double meanError,
+                double maxError,
+                boolean scaled,
+                SolverStats stats) {
             this.status = status;
             this.solutionValues = solutionValues;
+            this.dualValues = dualValues;
+            this.reducedCosts = reducedCosts;
             this.iterations = iterations;
             this.meanError = meanError;
             this.maxError = maxError;
@@ -59,7 +76,7 @@ public final class LpSolver {
 
     private LpOutcome solveInternal() {
         MipModel pModel = originalModel;
-        Presolver.PostsolveMap postMap = identityPostsolveMap(originalModel.numVars);
+        Presolver.PostsolveMap postMap = identityPostsolveMap(originalModel.numVars, originalModel.numRows);
 
         if (config.enablePresolve) {
             Presolver.PresolveResult pres = Presolver.presolve(originalModel, config, stats);
@@ -73,14 +90,28 @@ public final class LpSolver {
                 double[] origX = postMap.unmapSolution(new double[0]);
                 double[] resErr = computeOriginalResiduals(originalModel, origX);
                 if (originalModel.verifyFeasibility(origX, config)) {
-                    stats.recordResidual(resErr[1], 0.0);
-                    double obj = originalModel.evaluateOriginalObjective(origX);
-                    stats.incumbentObj = obj;
-                    stats.rootRelaxedObj = obj;
-                    SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
-                    return new LpOutcome(st, origX, 0, resErr[0], resErr[1], false, stats);
+                    if (config.justTakeFeasible) {
+                        stats.recordResidual(resErr[1], 0.0);
+                        double obj = originalModel.evaluateOriginalObjective(origX);
+                        stats.incumbentObj = obj;
+                        stats.rootRelaxedObj = obj;
+                        return new LpOutcome(SolutionType.FEASIBLE, origX, null, null, 0, resErr[0], resErr[1], false, stats);
+                    }
+                    double[] zeroY = new double[originalModel.numRows];
+                    double[] origR = computeOriginalReducedCosts(originalModel, zeroY);
+                    if (verifyOriginalDual(originalModel, origX, zeroY, origR, config)) {
+                        stats.recordResidual(resErr[1], 0.0);
+                        double obj = originalModel.evaluateOriginalObjective(origX);
+                        stats.incumbentObj = obj;
+                        stats.rootRelaxedObj = obj;
+                        return new LpOutcome(SolutionType.OPTIMUM, origX, zeroY, origR, 0, resErr[0], resErr[1], false, stats);
+                    }
+                    // Presolve fixed all variables via active constraints: solve original model directly for exact duals
+                    pModel = originalModel;
+                    postMap = identityPostsolveMap(originalModel.numVars, originalModel.numRows);
+                } else {
+                    return new LpOutcome(SolutionType.VUOTUM, null, 0, 0.0, 0.0, false, stats);
                 }
-                return new LpOutcome(SolutionType.VUOTUM, null, 0, 0.0, 0.0, false, stats);
             }
         } else {
             stats.presolveRowsBefore = originalModel.numRows;
@@ -101,10 +132,18 @@ public final class LpSolver {
             outcome = runDualAndValidate(pModel, null, postMap, false);
         }
 
-        // Numerical safety fallback 2: if presolved unscaled solve failed validation/numerics, retry original model directly
-        if (pModel != originalModel && needsFallback(outcome)) {
-            Presolver.PostsolveMap idMap = identityPostsolveMap(originalModel.numVars);
-            outcome = runDualAndValidate(originalModel, null, idMap, false);
+        // Numerical safety fallback 2: if presolved solve failed primal or dual validation, retry original model directly
+        if (pModel != originalModel && (needsFallback(outcome) || needsDualFallback(outcome))) {
+            Presolver.PostsolveMap idMap = identityPostsolveMap(originalModel.numVars, originalModel.numRows);
+            RuizScaling origScaling = computeRuizScaling(originalModel);
+            if (origScaling != null) {
+                outcome = runDualAndValidate(origScaling.scaledModel, origScaling, idMap, true);
+                if (needsFallback(outcome) || needsDualFallback(outcome)) {
+                    outcome = runDualAndValidate(originalModel, null, idMap, false);
+                }
+            } else {
+                outcome = runDualAndValidate(originalModel, null, idMap, false);
+            }
         }
 
         return outcome;
@@ -153,7 +192,35 @@ public final class LpSolver {
         stats.rootRelaxedObj = obj;
 
         SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
-        return new LpOutcome(st, origX, totalIters, resErr[0], resErr[1], scaled, stats);
+        double[] origY = null;
+        double[] origR = null;
+        if (!config.justTakeFeasible && lpRes.dualValues != null) {
+            double[] presolvedPi = lpRes.dualValues;
+            if (scaled && scaling != null) {
+                presolvedPi = scaling.unscaleDual(presolvedPi);
+            }
+            origY = new double[originalModel.numRows];
+            double senseSign = originalModel.maximize ? -1.0 : 1.0;
+            if (postMap.presolvedRowToOrig != null) {
+                int len = Math.min(presolvedPi.length, postMap.presolvedRowToOrig.length);
+                for (int pr = 0; pr < len; pr++) {
+                    int or = postMap.presolvedRowToOrig[pr];
+                    if (or >= 0 && or < origY.length) {
+                        double y = senseSign * presolvedPi[pr];
+                        origY[or] = (y == -0.0) ? 0.0 : y;
+                    }
+                }
+            } else {
+                int len = Math.min(presolvedPi.length, origY.length);
+                for (int i = 0; i < len; i++) {
+                    double y = senseSign * presolvedPi[i];
+                    origY[i] = (y == -0.0) ? 0.0 : y;
+                }
+            }
+            origR = computeOriginalReducedCosts(originalModel, origY);
+        }
+
+        return new LpOutcome(st, origX, origY, origR, totalIters, resErr[0], resErr[1], scaled, stats);
     }
 
     private boolean needsFallback(LpOutcome outcome) {
@@ -166,12 +233,136 @@ public final class LpSolver {
         return outcome.maxError > config.feasCheckTol * 10.0;
     }
 
-    private static Presolver.PostsolveMap identityPostsolveMap(int n) {
+    private boolean needsDualFallback(LpOutcome outcome) {
+        if (config.justTakeFeasible || outcome.status != SolutionType.OPTIMUM) {
+            return false;
+        }
+        if (outcome.solutionValues == null || outcome.dualValues == null || outcome.reducedCosts == null) {
+            return true;
+        }
+        return !verifyOriginalDual(originalModel, outcome.solutionValues, outcome.dualValues, outcome.reducedCosts, config);
+    }
+
+    private static double[] computeOriginalReducedCosts(MipModel model, double[] origY) {
+        int n = model.numVars;
+        int m = model.numRows;
+        double[] r = new double[n];
+        double senseSign = model.maximize ? -1.0 : 1.0;
+        for (int j = 0; j < n; j++) {
+            r[j] = senseSign * model.obj[j];
+        }
+        for (int i = 0; i < m; i++) {
+            double yi = origY[i];
+            if (yi == 0.0) {
+                continue;
+            }
+            int[] cols = model.rowColIdx[i];
+            double[] vals = model.rowVal[i];
+            for (int k = 0; k < cols.length; k++) {
+                r[cols[k]] -= yi * vals[k];
+            }
+        }
+        for (int j = 0; j < n; j++) {
+            if (Math.abs(r[j]) <= 1e-14 || r[j] == -0.0) {
+                r[j] = 0.0;
+            }
+        }
+        return r;
+    }
+
+    private static boolean verifyOriginalDual(
+            MipModel model, double[] x, double[] y, double[] r, SolverConfig cfg) {
+        int m = model.numRows;
+        int n = model.numVars;
+        double dTol = Math.max(1e-6, cfg.dualTol * 100.0);
+        double pTol = Math.max(1e-6, cfg.feasCheckTol * 10.0);
+        boolean max = model.maximize;
+
+        double dualObj = model.objOffset;
+
+        for (int i = 0; i < m; i++) {
+            double yi = y[i];
+            if (!Double.isFinite(yi)) {
+                return false;
+            }
+            int[] cols = model.rowColIdx[i];
+            double[] vals = model.rowVal[i];
+            double act = 0.0;
+            for (int k = 0; k < cols.length; k++) {
+                act += vals[k] * x[cols[k]];
+            }
+            boolean hasLhs = !Double.isInfinite(model.rowLhs[i]);
+            boolean hasRhs = !Double.isInfinite(model.rowRhs[i]);
+            if (!hasLhs && hasRhs) {
+                // LE constraint: a^T x <= b
+                if (max ? (yi < -dTol) : (yi > dTol)) {
+                    return false;
+                }
+                if (Math.abs(yi) > dTol && Math.abs(model.rowRhs[i] - act) > pTol * (1.0 + Math.abs(model.rowRhs[i]))) {
+                    return false;
+                }
+                dualObj += model.rowRhs[i] * yi;
+            } else if (hasLhs && !hasRhs) {
+                // GE constraint: a^T x >= b
+                if (max ? (yi > dTol) : (yi < -dTol)) {
+                    return false;
+                }
+                if (Math.abs(yi) > dTol && Math.abs(act - model.rowLhs[i]) > pTol * (1.0 + Math.abs(model.rowLhs[i]))) {
+                    return false;
+                }
+                dualObj += model.rowLhs[i] * yi;
+            } else if (hasLhs && hasRhs) {
+                // EQ constraint: a^T x == b (y free)
+                dualObj += model.rowRhs[i] * yi;
+            }
+        }
+
+        double senseSign = max ? -1.0 : 1.0;
+        for (int j = 0; j < n; j++) {
+            double rj = r[j];
+            if (!Double.isFinite(rj)) {
+                return false;
+            }
+            double xj = x[j];
+            double lj = model.lb[j];
+            double uj = model.ub[j];
+            double cj = senseSign * model.obj[j];
+            double rTol = dTol * (1.0 + Math.abs(cj));
+
+            boolean atLb = !Double.isInfinite(lj) && Math.abs(xj - lj) <= pTol * (1.0 + Math.abs(lj));
+            boolean atUb = !Double.isInfinite(uj) && Math.abs(xj - uj) <= pTol * (1.0 + Math.abs(uj));
+
+            if (!atLb && !atUb) {
+                if (Math.abs(rj) > rTol) {
+                    return false;
+                }
+            } else if (atLb && !atUb) {
+                if (max ? (rj > rTol) : (rj < -rTol)) {
+                    return false;
+                }
+            } else if (atUb && !atLb) {
+                if (max ? (rj < -rTol) : (rj > rTol)) {
+                    return false;
+                }
+            }
+            dualObj += rj * xj;
+        }
+
+        double primalObj = model.evaluateOriginalObjective(x);
+        double objTol = Math.max(1e-5, dTol * (1.0 + Math.abs(primalObj)));
+        return Math.abs(primalObj - dualObj) <= objTol;
+    }
+
+    private static Presolver.PostsolveMap identityPostsolveMap(int n, int m) {
         int[] map = new int[n];
         for (int j = 0; j < n; j++) {
             map[j] = j;
         }
-        return new Presolver.PostsolveMap(n, n, map, map, new double[n]);
+        int[] rowMap = new int[m];
+        for (int i = 0; i < m; i++) {
+            rowMap[i] = i;
+        }
+        return new Presolver.PostsolveMap(n, n, map, map, new double[n], m, rowMap);
     }
 
     /**
@@ -225,10 +416,12 @@ public final class LpSolver {
 
     private static final class RuizScaling {
         final MipModel scaledModel;
+        final double[] rowScale;
         final double[] colScale;
 
-        RuizScaling(MipModel scaledModel, double[] colScale) {
+        RuizScaling(MipModel scaledModel, double[] rowScale, double[] colScale) {
             this.scaledModel = scaledModel;
+            this.rowScale = rowScale;
             this.colScale = colScale;
         }
 
@@ -236,6 +429,14 @@ public final class LpSolver {
             double[] out = new double[scaledX.length];
             for (int j = 0; j < out.length; j++) {
                 out[j] = scaledX[j] * colScale[j];
+            }
+            return out;
+        }
+
+        double[] unscaleDual(double[] scaledPi) {
+            double[] out = new double[scaledPi.length];
+            for (int i = 0; i < out.length; i++) {
+                out[i] = scaledPi[i] * rowScale[i];
             }
             return out;
         }
@@ -341,7 +542,7 @@ public final class LpSolver {
                 sLb, sUb, model.varType,
                 model.isSemicont, model.semiLower, model.semiUpper,
                 model.varNames, sRowCols, sRowVals, sRowLhs, sRowRhs, model.sosConstraints);
-        return new RuizScaling(scaledModel, colScale);
+        return new RuizScaling(scaledModel, rowScale, colScale);
     }
 
     private static double clamp(double v, double lo, double hi) {

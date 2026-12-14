@@ -13,6 +13,7 @@ package org.ssclab.pl.milp;
  *   <li>{@link #INCLUDE_CONSTRAINT}: Includes the Left-Hand Side (LHS) and Right-Hand Side (RHS) values of the constraints in the solution.</li>
  *   <li>{@link #INCLUDE_META}: Provides metadata about the optimization process, such as execution time, number of threads, number of iterations, etc.</li>
  *   <li>{@link #INCLUDE_TYPEVAR}: Indicates the original type of each variable in the solution (e.g., integer, binary, continuous).</li>
+ *   <li>{@link #INCLUDE_DUAL_SOLUTION}: Includes the optimal dual solution (shadow prices, reduced costs, and dual objective value) for LP problems.</li>
  * </ul>
  * 
  * This enumeration is used as an argument in the {@code getSolutionAsJson} method, enabling flexibility in the information presented in the JSON format.
@@ -43,6 +44,12 @@ public enum SolutionDetail {
     /**
      * Includes the original type of each variable (e.g., integer, binary, continuous).
      */
-    INCLUDE_TYPEVAR
+    INCLUDE_TYPEVAR,
+
+    /**
+     * Includes the optimal dual solution (shadow prices, reduced costs, and dual objective value)
+     * in the JSON output for LP problems.
+     */
+    INCLUDE_DUAL_SOLUTION
 }
 

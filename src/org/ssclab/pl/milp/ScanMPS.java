@@ -22,7 +22,7 @@ import org.ssclab.log.SscLogger;
  * Parser for MPS (Mathematical Programming System) format.
  * Supports both fixed-width and free-format MPS files.
  * Handles NAME, OBJSENSE, OBJNAME, ROWS, COLUMNS, RHS, RANGES, BOUNDS, SOS, ENDATA sections.
- * Performs strict validation and throws descriptive LPException on any syntax or section error.
+ * Performs strict validation and throws descriptive ParseException on any syntax or section error.
  *
  * @author Stefano Scarioli
  */
@@ -96,14 +96,14 @@ final class ScanMPS {
 
 	public ScanMPS(String mpsContent) throws LPException {
 		if (mpsContent == null || mpsContent.trim().isEmpty()) {
-			throw new LPException(RB.getString("org.ssclab.pl.milp.mps.msg11"));
+			throw new ParseException(RB.getString("org.ssclab.pl.milp.mps.msg11"));
 		}
 		parse(new BufferedReader(new StringReader(mpsContent)));
 	}
 
 	public ScanMPS(BufferedReader br) throws LPException {
 		if (br == null) {
-			throw new LPException(RB.getString("org.ssclab.pl.milp.mps.msg11"));
+			throw new ParseException(RB.getString("org.ssclab.pl.milp.mps.msg11"));
 		}
 		parse(br);
 	}
@@ -131,7 +131,7 @@ final class ScanMPS {
 
 				// If data or header appears after ENDATA
 				if (endataFound) {
-					throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg15", lineNumber));
+					throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg15", lineNumber));
 				}
 
 				// Check for section header (starts at column 0 without leading whitespace)
@@ -142,21 +142,21 @@ final class ScanMPS {
 
 					// Strict validation: header MUST be in VALID_SECTIONS
 					if (!VALID_SECTIONS.contains(keyword)) {
-						throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg13", headerTokens[0], lineNumber));
+						throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg13", headerTokens[0], lineNumber));
 					}
 
 					// Check duplicates (e.g., duplicate ROWS, COLUMNS, etc.)
 					if (visitedSections.contains(keyword) && !keyword.equals("SOS")) {
-						throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg16", keyword, lineNumber));
+						throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg16", keyword, lineNumber));
 					}
 					visitedSections.add(keyword);
 
 					// Section order checks
 					if (keyword.equals("COLUMNS") && !rowsSectionFound) {
-						throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg2", lineNumber));
+						throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg2", lineNumber));
 					}
 					if ((keyword.equals("RHS") || keyword.equals("RANGES") || keyword.equals("BOUNDS") || keyword.equals("SOS")) && !columnsSectionFound) {
-						throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg16", keyword, lineNumber));
+						throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg16", keyword, lineNumber));
 					}
 
 					if (currentSection.equals("SOS")) {
@@ -195,7 +195,7 @@ final class ScanMPS {
 
 				// Data line without any preceding section header
 				if (currentSection.isEmpty()) {
-					throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNumber, line));
+					throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNumber, line));
 				}
 
 				switch (currentSection) {
@@ -229,7 +229,7 @@ final class ScanMPS {
 						parseSosLine(trimmed, lineNumber);
 						break;
 					default:
-						throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNumber, line));
+						throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNumber, line));
 				}
 			}
 		} catch (LPException e) {
@@ -243,26 +243,26 @@ final class ScanMPS {
 			finalizeCurrentSosGroup(lineNumber);
 		}
 		if (visitedSections.contains("SOS") && sosGroups.isEmpty()) {
-			throw new LPException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg13"));
+			throw new ParseException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg13"));
 		}
 		if (!endataFound) {
-			throw new LPException(RB.getString("org.ssclab.pl.milp.mps.msg14"));
+			throw new ParseException(RB.getString("org.ssclab.pl.milp.mps.msg14"));
 		}
 		if (!rowsSectionFound) {
-			throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg2", lineNumber));
+			throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg2", lineNumber));
 		}
 		if (!columnsSectionFound || varIndex.isEmpty()) {
-			throw new LPException(RB.getString("org.ssclab.pl.milp.mps.msg10"));
+			throw new ParseException(RB.getString("org.ssclab.pl.milp.mps.msg10"));
 		}
 
 		// Determine objective row
 		if (specifiedObjName != null) {
 			if (!rowTypes.containsKey(specifiedObjName) || !rowTypes.get(specifiedObjName).equals("N")) {
-				throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg12", specifiedObjName));
+				throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg12", specifiedObjName));
 			}
 			this.objectiveRowName = specifiedObjName;
 		} else if (this.objectiveRowName == null) {
-			throw new LPException(RB.getString("org.ssclab.pl.milp.mps.msg3"));
+			throw new ParseException(RB.getString("org.ssclab.pl.milp.mps.msg3"));
 		}
 
 		// Apply standard MPS default bounds for variables defined inside INTORG blocks:
@@ -284,7 +284,7 @@ final class ScanMPS {
 			Double lb = lowerBounds.get(vName);
 			Double ub = upperBounds.get(vName);
 			if (lb != null && ub != null && lb > ub) {
-				throw new LPException(RB.format("it.ssc.pl.milp.Var.msg1", lb, ub) + " (" + vName + ")");
+				throw new ParseException(RB.format("it.ssc.pl.milp.Var.msg1", lb, ub) + " (" + vName + ")");
 			}
 		}
 	}
@@ -301,17 +301,17 @@ final class ScanMPS {
 	private void parseRowsLine(String line, int lineNum) throws LPException {
 		String[] tokens = line.split("\\s+");
 		if (tokens.length < 2) {
-			throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
+			throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
 		}
 		String type = tokens[0].toUpperCase();
 		String rowName = tokens[1];
 
 		if (!type.equals("N") && !type.equals("L") && !type.equals("G") && !type.equals("E")) {
-			throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg4", type, lineNum));
+			throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg4", type, lineNum));
 		}
 
 		if (rowTypes.containsKey(rowName)) {
-			throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg9", rowName, lineNum));
+			throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg9", rowName, lineNum));
 		}
 
 		rowTypes.put(rowName, type);
@@ -354,7 +354,7 @@ final class ScanMPS {
 		}
 
 		if (tokens.length < 3) {
-			throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
+			throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
 		}
 
 		String colName = tokens[0];
@@ -375,7 +375,7 @@ final class ScanMPS {
 			double value = parseDouble(tokens[i + 1], lineNum);
 
 			if (!rowTypes.containsKey(rowName)) {
-				throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg5", rowName, lineNum));
+				throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg5", rowName, lineNum));
 			}
 
 			matrixA.get(rowName).put(colName, value);
@@ -387,7 +387,7 @@ final class ScanMPS {
 	private void parseRHSLine(String line, int lineNum) throws LPException {
 		String[] tokens = line.split("\\s+");
 		if (tokens.length < 2) {
-			throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
+			throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
 		}
 
 		int startIndex;
@@ -416,7 +416,7 @@ final class ScanMPS {
 			double value = parseDouble(tokens[i + 1], lineNum);
 
 			if (!rowTypes.containsKey(rowName)) {
-				throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg6", rowName, lineNum));
+				throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg6", rowName, lineNum));
 			}
 
 			rhsValues.put(rowName, value);
@@ -426,7 +426,7 @@ final class ScanMPS {
 	private void parseRangesLine(String line, int lineNum) throws LPException {
 		String[] tokens = line.split("\\s+");
 		if (tokens.length < 2) {
-			throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
+			throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
 		}
 
 		int startIndex;
@@ -452,7 +452,7 @@ final class ScanMPS {
 			double value = parseDouble(tokens[i + 1], lineNum);
 
 			if (!rowTypes.containsKey(rowName)) {
-				throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg6", rowName, lineNum));
+				throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg6", rowName, lineNum));
 			}
 
 			rangeValues.put(rowName, value);
@@ -462,7 +462,7 @@ final class ScanMPS {
 	private void parseBoundsLine(String line, int lineNum) throws LPException {
 		String[] tokens = line.split("\\s+");
 		if (tokens.length < 2) {
-			throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
+			throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
 		}
 
 		String boundType = tokens[0].toUpperCase();
@@ -507,15 +507,15 @@ final class ScanMPS {
 
 		switch (boundType) {
 			case "LO": // Lower bound: x >= value
-				if (value == null) throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
+				if (value == null) throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
 				lowerBounds.put(colName, value);
 				break;
 			case "UP": // Upper bound: x <= value
-				if (value == null) throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
+				if (value == null) throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
 				upperBounds.put(colName, value);
 				break;
 			case "FX": // Fixed variable: x = value
-				if (value == null) throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
+				if (value == null) throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
 				lowerBounds.put(colName, value);
 				upperBounds.put(colName, value);
 				break;
@@ -538,25 +538,25 @@ final class ScanMPS {
 				this.isMilp = true;
 				break;
 			case "UI": // Upper bound on integer variable
-				if (value == null) throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
+				if (value == null) throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
 				upperBounds.put(colName, value);
 				integerVars.add(colName);
 				this.isMilp = true;
 				break;
 			case "LI": // Lower bound on integer variable
-				if (value == null) throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
+				if (value == null) throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
 				lowerBounds.put(colName, value);
 				integerVars.add(colName);
 				this.isMilp = true;
 				break;
 			case "SC": // Semi-continuous variable
-				if (value == null) throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
+				if (value == null) throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg1", lineNum, line));
 				upperBounds.put(colName, value);
 				semicontVars.add(colName);
 				this.isMilp = true;
 				break;
 			default:
-				throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg7", boundType, lineNum));
+				throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg7", boundType, lineNum));
 		}
 	}
 
@@ -594,7 +594,7 @@ final class ScanMPS {
 
 		// Member line: must be inside an open set
 		if (this.currentSosType == null) {
-			throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg18", lineNumber));
+			throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg18", lineNumber));
 		}
 
 		int i = 0;
@@ -606,15 +606,15 @@ final class ScanMPS {
 			} else if (varIndex.containsKey(rawVarName.toUpperCase())) {
 				varName = rawVarName.toUpperCase();
 			} else {
-				throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg15", rawVarName));
+				throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg15", rawVarName));
 			}
 
 			if (declaredSosVars.contains(varName)) {
-				throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14", varName));
+				throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14", varName));
 			}
 			for (SosMember m : currentSosMembers) {
 				if (m.varName.equals(varName)) {
-					throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14", varName));
+					throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14", varName));
 				}
 			}
 
@@ -636,11 +636,11 @@ final class ScanMPS {
 
 		if (this.currentSosType.equals("S1")) {
 			if (this.currentSosMembers.size() < 2) {
-				throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg19"));
+				throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg19"));
 			}
 		} else if (this.currentSosType.equals("S2")) {
 			if (this.currentSosMembers.size() < 3) {
-				throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg20"));
+				throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg20"));
 			}
 		}
 
@@ -701,7 +701,7 @@ final class ScanMPS {
 			}
 			return Double.parseDouble(cleaned);
 		} catch (NumberFormatException e) {
-			throw new LPException(RB.format("org.ssclab.pl.milp.mps.msg8", s, lineNum));
+			throw new ParseException(RB.format("org.ssclab.pl.milp.mps.msg8", s, lineNum));
 		}
 	}
 

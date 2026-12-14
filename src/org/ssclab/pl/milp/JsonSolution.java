@@ -66,6 +66,11 @@ public class JsonSolution {
      */
 
 	JsonSolution( Meta meta,TARGET_FO target,SolutionType typeSolution,Solution[] solution, SolutionDetail... option) {
+		this(meta, target, typeSolution, solution, null, option);
+	}
+
+	JsonSolution( Meta meta,TARGET_FO target,SolutionType typeSolution,Solution[] solution, DualSolution dualSolution, SolutionDetail... option) {
+		SolutionDetail[] safeOptions = (option != null) ? option : new SolutionDetail[0];
 		// TODO Auto-generated constructor stub
 		String target_fo="min";
 		this.isFormatted=false;
@@ -108,20 +113,24 @@ public class JsonSolution {
 		}
 		
 		JsonObjectBuilder jsonObjectBuild= Json.createObjectBuilder();
-		if(Arrays.asList(option).contains(SolutionDetail.INCLUDE_META)) {
+		if(Arrays.asList(safeOptions).contains(SolutionDetail.INCLUDE_META)) {
 			jsonObjectBuild.add("meta", metaJsonBuilder);
 		}
 		
 		//System.out.println("hh:"+solution[0]);
-		this.option = option;
+		this.option = safeOptions;
 		//SolutionType typeSolution = solution[0].getTypeSolution();
 		String statusolution = getStringTypeSolution(typeSolution);
 		
 		jsonObjectBuild.add("objectiveType", target_fo)
 					   .add("status", statusolution)
 					   .add("solution", getSolution(false,solution[0]));
-		if(solution.length==2 && Arrays.asList(option).contains(SolutionDetail.INCLUDE_RELAXED)) {
+		if(solution.length==2 && Arrays.asList(safeOptions).contains(SolutionDetail.INCLUDE_RELAXED)) {
 			jsonObjectBuild.add("relaxedSolution",  getSolution(true,solution[1]));
+		}
+		if(Arrays.asList(safeOptions).contains(SolutionDetail.INCLUDE_DUAL_SOLUTION)) {
+			String dualTargetFo = (target == TARGET_FO.MAX) ? "min" : "max";
+			jsonObjectBuild.add("dualSolution", getDualSolutionJson(dualTargetFo, dualSolution, solution.length > 0 ? solution[0] : null));
 		}
 		
 		model =jsonObjectBuild.build();
@@ -206,6 +215,69 @@ public class JsonSolution {
 			}
 		} 
 		else jsonObject = Json.createObjectBuilder();;
+
+		return jsonObject;
+	}
+
+	private JsonObjectBuilder getDualSolutionJson(String dualTargetFo, DualSolution dualSolution, Solution primalSolution) {
+		if (dualSolution == null || this.typeSolution != SolutionType.OPTIMAL) {
+			return Json.createObjectBuilder();
+		}
+		JsonObjectBuilder jsonObject = Json.createObjectBuilder();
+		jsonObject.add("objectiveType", dualTargetFo);
+		jsonObject.add("objectiveValue", dualSolution.getValue());
+
+		JsonObjectBuilder dualVariables = Json.createObjectBuilder();
+		for (Variable var : dualSolution.getVariables()) {
+			Double lower = var.getLower();
+			Double upper = var.getUpper();
+			JsonObjectBuilder variable = Json.createObjectBuilder()
+					.add("value", var.getValue());
+
+			if (Arrays.asList(option).contains(SolutionDetail.INCLUDE_TYPEVAR)) {
+				variable.add("type", var.getType().toString());
+			}
+			if (Arrays.asList(option).contains(SolutionDetail.INCLUDE_BOUNDS)) {
+				if (Double.isInfinite(lower)) variable.add("lower", JsonValue.NULL);
+				else variable.add("lower", lower);
+				if (Double.isInfinite(upper)) variable.add("upper", JsonValue.NULL);
+				else variable.add("upper", upper);
+			}
+			dualVariables.add(var.getName(), variable);
+		}
+		jsonObject.add("variables", dualVariables);
+
+		JsonObjectBuilder reducedCostsJson = Json.createObjectBuilder();
+		double[] redCosts = dualSolution.getReducedCosts();
+		String[] varNames = null;
+		if (dualSolution instanceof DualSolutionImpl) {
+			varNames = ((DualSolutionImpl) dualSolution).getPrimalVariableNames();
+		} else if (primalSolution != null && primalSolution.getVariables() != null) {
+			Variable[] pVars = primalSolution.getVariables();
+			varNames = new String[pVars.length];
+			for (int j = 0; j < pVars.length; j++) {
+				varNames[j] = pVars[j].getName();
+			}
+		}
+		if (redCosts != null && varNames != null) {
+			int len = Math.min(redCosts.length, varNames.length);
+			for (int j = 0; j < len; j++) {
+				reducedCostsJson.add(varNames[j], redCosts[j]);
+			}
+		}
+		jsonObject.add("reducedCosts", reducedCostsJson);
+
+		if (Arrays.asList(option).contains(SolutionDetail.INCLUDE_CONSTRAINT)) {
+			JsonArrayBuilder dualConstraints = Json.createArrayBuilder();
+			for (SolutionConstraint cons : dualSolution.getSolutionConstraint()) {
+				dualConstraints.add(Json.createObjectBuilder()
+						.add("name", cons.getName())
+						.add("lhs", cons.getValue())
+						.add("rel", cons.getRel().toString())
+						.add("rhs", cons.getRhs()));
+			}
+			jsonObject.add("constraints", dualConstraints);
+		}
 
 		return jsonObject;
 	}

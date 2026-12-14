@@ -29,13 +29,22 @@ public final class DualSimplexSolver {
         public final double[] primalValues; // length n (structural only)
         public final BasisSnapshot basis;
         public final int iterations;
+        public final double[] dualValues; // length model.numRows (internal min sense), null if non-optimal
+        public final double[] reducedCosts; // length n (internal min sense), null if non-optimal
 
         public LpResult(LpStatus status, double objVal, double[] primalValues, BasisSnapshot basis, int iterations) {
+            this(status, objVal, primalValues, basis, iterations, null, null);
+        }
+
+        public LpResult(LpStatus status, double objVal, double[] primalValues, BasisSnapshot basis, int iterations,
+                double[] dualValues, double[] reducedCosts) {
             this.status = status;
             this.objVal = objVal;
             this.primalValues = primalValues;
             this.basis = basis;
             this.iterations = iterations;
+            this.dualValues = dualValues;
+            this.reducedCosts = reducedCosts;
         }
     }
 
@@ -632,7 +641,11 @@ public final class DualSimplexSolver {
         for (int j = 0; j < n; j++) {
             obj += origCost[j] * x[j];
         }
-        return new LpResult(LpStatus.OPTIMAL, obj, x, captureBasis(), totalIter);
+        // Refresh exact dual multipliers pi and reduced costs dj from final LU basis
+        computeDualsAndReducedCosts();
+        double[] dualVals = (model.numRows > 0) ? Arrays.copyOf(pi, model.numRows) : new double[0];
+        double[] redCosts = Arrays.copyOf(dj, n);
+        return new LpResult(LpStatus.OPTIMAL, obj, x, captureBasis(), totalIter, dualVals, redCosts);
     }
 
     private double getNonbasicOrZero(int j) {

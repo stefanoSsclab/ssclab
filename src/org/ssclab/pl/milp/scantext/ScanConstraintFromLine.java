@@ -124,11 +124,11 @@ public class ScanConstraintFromLine {
 			String numero2=upper.group(14);
 			String punto2=upper.group(15); 
 			
-			if(numero1==null && punto1==null  && numero2==null && punto2==null) throw new LPException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg4")+" "+line);
+			if(numero1==null && punto1==null  && numero2==null && punto2==null) throw new ParseException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg4")+" "+line);
 
 			String nome_var=upper.group(8).toUpperCase();
 			int index=nomi_var.indexOf(nome_var);
-			if(index==-1 ) throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg5",nome_var,line));
+			if(index==-1 ) throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg5",nome_var,line));
 
 			
 			/*
@@ -152,7 +152,7 @@ public class ScanConstraintFromLine {
 					a1 = expression2.evaluate();
 				}
 				catch(Exception e) {
-					throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromLine.msg1")+" "+numero1);
+					throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromLine.msg1")+" "+numero1);
 				}
 				if(segno1.equals("-"))  a1=- a1;
 			}
@@ -165,7 +165,7 @@ public class ScanConstraintFromLine {
 					a2 = expression2.evaluate();
 				}
 				catch(Exception e) {
-					throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromLine.msg1")+" "+numero2);
+					throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromLine.msg1")+" "+numero2);
 				}
 				if(segno2.equals("-"))  a2=- a2;
 			}
@@ -174,22 +174,22 @@ public class ScanConstraintFromLine {
 			if(minore) {
 				if(numero1!=null || punto1!=null) {
 					if(arraysProb.array_lower[index]==null) arraysProb.array_lower[index]=a1;
-					else throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg6",nome_var));
+					else throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg6",nome_var));
 				}
 
 				if(numero2!=null || punto2!=null) {
 					if(arraysProb.array_upper[index]==null) arraysProb.array_upper[index]=a2;
-					else throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg7",nome_var));
+					else throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg7",nome_var));
 				}
 			}
 			else {
 				if(numero1!=null || punto1!=null) {
 					if(arraysProb.array_upper[index]==null) arraysProb.array_upper[index]=a1;
-					else throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg7",nome_var));
+					else throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg7",nome_var));
 				}
 				if(numero2!=null || punto2!=null)  {
 					if(arraysProb.array_lower[index]==null) arraysProb.array_lower[index]=a2;
-					else throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg6",nome_var));
+					else throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg6",nome_var));
 				}
 			}
 		}
@@ -215,7 +215,7 @@ public class ScanConstraintFromLine {
 			String line2=line.replaceAll("(?i)(int)\\s+", "").trim();
 			//System.out.println("@@@@@@@@@@@@::"+line);
 			String[] tokens = line2.split("\\s*,\\s*");
-			if(tokens.length==0) throw new LPException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg8")+" "+line);
+			if(tokens.length==0) throw new ParseException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg8")+" "+line);
 			for(String none_var:tokens) {  
 				//System.out.println("->"+none_var+"<-");
 				if(none_var.endsWith("*")) { 
@@ -226,18 +226,18 @@ public class ScanConstraintFromLine {
 							trovate=true;
 							index=nomi_var.indexOf(variabile);
 							if(arraysProb.array_int[index]==1) 
-								throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg16",variabile));
+								throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg16",variabile));
 							
 							arraysProb.array_int[index]=1;
 							//System.out.println("->"+none_var+"<- 111");
 						}
 					}
-					if(!trovate)  throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg22")+prefix+"*");
+					if(!trovate)  throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg22")+prefix+"*");
 				}
 				else { 
 					index=nomi_var.indexOf(none_var.toUpperCase());
-					if(index==-1 ) throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg12", none_var));
-					if(arraysProb.array_int[index]==1) throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg16",none_var));
+					if(index==-1 ) throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg12", none_var));
+					if(arraysProb.array_int[index]==1) throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg16",none_var));
 					arraysProb.array_int[index]=1;
 				}
 			}		 
@@ -256,7 +256,7 @@ public class ScanConstraintFromLine {
 			String line2=line.replaceAll("(?i)(bin)\\s+", "").trim();
 			//System.out.println("@@@@@@@@@@@@::"+line);
 			String[] tokens = line2.split("\\s*,\\s*");
-			if(tokens.length==0) throw new LPException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg10")+" "+line);
+			if(tokens.length==0) throw new ParseException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg10")+" "+line);
 			for(String none_var:tokens) {  
 				if(none_var.endsWith("*")) { 
 					String prefix=none_var.replace("*", "").toUpperCase();
@@ -266,18 +266,18 @@ public class ScanConstraintFromLine {
 							trovate=true;
 							index=nomi_var.indexOf(variabile);
 							if(arraysProb.array_bin[index]==1) 
-								throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg17",variabile));
+								throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg17",variabile));
 							
 							arraysProb.array_bin[index]=1;
 							//System.out.println("->"+none_var+"<- 111");
 						}
 					}
-					if(!trovate)  throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg22")+prefix+"*");
+					if(!trovate)  throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg22")+prefix+"*");
 				}
 				else { 
 					index=nomi_var.indexOf(none_var.toUpperCase());
-					if(index==-1 )  throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg2", none_var));
-					if(arraysProb.array_bin[index]==1) throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg17",none_var));
+					if(index==-1 )  throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg2", none_var));
+					if(arraysProb.array_bin[index]==1) throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg17",none_var));
 					arraysProb.array_bin[index]=1;
 				}	
 			}	
@@ -295,7 +295,7 @@ public class ScanConstraintFromLine {
 			String line2=line.replaceAll("(?i)(sec)\\s+", "").trim();
 			//System.out.println("@@@@@@@@@@@@::"+line);
 			String[] tokens = line2.split("\\s*,\\s*");
-			if(tokens.length==0) throw new LPException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg9")+" "+line);
+			if(tokens.length==0) throw new ParseException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg9")+" "+line);
 			for(String none_var:tokens) {  
 				if(none_var.endsWith("*")) { 
 					String prefix=none_var.replace("*", "").toUpperCase();
@@ -305,18 +305,18 @@ public class ScanConstraintFromLine {
 							trovate=true;
 							index=nomi_var.indexOf(variabile);
 							if(arraysProb.array_sec[index]==1) 
-								throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg18",variabile));
+								throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg18",variabile));
 							
 							arraysProb.array_sec[index]=1;
 							//System.out.println("->"+none_var+"<- 111");
 						}
 					}
-					if(!trovate)  throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg22")+prefix+"*");
+					if(!trovate)  throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg22")+prefix+"*");
 				}
 				else { 
 					index=nomi_var.indexOf(none_var.toUpperCase());
-					if(index==-1 )  throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg2", none_var));
-					if(arraysProb.array_sec[index]==1) throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg18",none_var));
+					if(index==-1 )  throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg2", none_var));
+					if(arraysProb.array_sec[index]==1) throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg18",none_var));
 					arraysProb.array_sec[index]=1;
 				}	
 			}	
@@ -386,7 +386,7 @@ public class ScanConstraintFromLine {
 
 					String nome_var=matcher2.group(4).toUpperCase(); 
 					index=nomi_var.indexOf(nome_var);
-					if(index==-1 ) throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg2",nome_var));
+					if(index==-1 ) throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg2",nome_var));
 					
 					if(_j==0) Ai[index]=aj+Ai[index];
 					else Ai[index]=-aj+Ai[index];
@@ -408,7 +408,7 @@ public class ScanConstraintFromLine {
 				  	    aj = expression2.evaluate();
 					}
 					catch(Exception e) {
-						throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromLine.msg1")+" "+number_var);
+						throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromLine.msg1")+" "+number_var);
 					}
 					if(segno_var.equals("-"))  aj=- aj;
 					
@@ -416,7 +416,7 @@ public class ScanConstraintFromLine {
 					//System.out.println("numero []:"+aj);
 					String nome_var=matcher4.group(4).toUpperCase(); 
 					index=nomi_var.indexOf(nome_var);
-					if(index==-1 ) throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg2",nome_var));
+					if(index==-1 ) throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg2",nome_var));
 					//System.out.println("var []:"+nome_var);
 					if(_j==0) Ai[index]=aj+Ai[index];
 					else Ai[index]=-aj+Ai[index];
@@ -452,7 +452,7 @@ public class ScanConstraintFromLine {
 						bi = expression2.evaluate();
 					}
 					catch(Exception e) {
-						throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromLine.msg1")+" "+number_var);
+						throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromLine.msg1")+" "+number_var);
 						
 					}
 					if(segno_var.equals("-"))  bi=- bi;
@@ -491,7 +491,7 @@ public class ScanConstraintFromLine {
 			
 			String line2=line.replaceAll("\\s*(?i)(sos[12]\\s*:\\s*bin(\\s*:\\s*force)?)\\s+","").trim();
 			String[] tokens = line2.split("\\s*,\\s*");
-			if(tokens.length==0) throw new LPException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg13")+" "+line);
+			if(tokens.length==0) throw new ParseException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg13")+" "+line);
 			for(String none_var:tokens) {  
 				if(none_var.endsWith("*") && (typeSos==TYPE_SOS_GROUP.SOS1_BIN_FORCE || typeSos==TYPE_SOS_GROUP.SOS1_BIN)) { 
 					String prefix=none_var.replace("*", "").toUpperCase();
@@ -499,22 +499,22 @@ public class ScanConstraintFromLine {
 						if(variabile.startsWith(prefix)) {
 							index=nomi_var.indexOf(variabile);
 							if(arraysProb.array_sos[index]!=null) 
-								throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",variabile));
+								throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",variabile));
 							arraysProb.array_sos[index]=TYPE_VAR.BINARY;
 							arraysProb.array_bin[index]=1;
 							group.addVar(variabile.toUpperCase(), index);
 						}
 					}
-					if(group.size()==0) throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg22")+prefix+"*");
+					if(group.size()==0) throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg22")+prefix+"*");
 				}
 				else if(none_var.endsWith("*") && (typeSos==TYPE_SOS_GROUP.SOS2_BIN_FORCE || typeSos==TYPE_SOS_GROUP.SOS2_BIN)) { 
-					throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg21"));
+					throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg21"));
 				}
 				else { 
 					index=nomi_var.indexOf(none_var.toUpperCase());
-					if(index==-1 ) throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg15", none_var));
+					if(index==-1 ) throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg15", none_var));
 					if(arraysProb.array_sos[index]!=null) 
-						throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",none_var));
+						throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",none_var));
 					
 					arraysProb.array_sos[index]=TYPE_VAR.BINARY;
 					arraysProb.array_bin[index]=1;
@@ -523,11 +523,11 @@ public class ScanConstraintFromLine {
 			}	
 			if(typeSos==TYPE_SOS_GROUP.SOS1_BIN || typeSos==TYPE_SOS_GROUP.SOS1_BIN_FORCE) {
 				if(group.size() < 2) 
-					 throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg19"));
+					 throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg19"));
 			}
 			else if(typeSos==TYPE_SOS_GROUP.SOS2_BIN || typeSos==TYPE_SOS_GROUP.SOS2_BIN_FORCE) {
 				if(group.size() < 3) 
-					 throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg20"));
+					 throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg20"));
 			}
 			arraysProb.listSosGroup.add(group);
 		} 
@@ -544,7 +544,7 @@ public class ScanConstraintFromLine {
 						
 			String line2=line.replaceAll("\\s*(?i)(sos[12]\\s*:\\s*int)\\s+", "").trim();
 			String[] tokens = line2.split("\\s*,\\s*");
-			if(tokens.length==0) throw new LPException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg13")+" "+line);
+			if(tokens.length==0) throw new ParseException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg13")+" "+line);
 			for(String none_var:tokens) {  
 				if(none_var.endsWith("*") && typeSos==TYPE_SOS_GROUP.SOS1_INT) { 
 					String prefix=none_var.replace("*", "").toUpperCase();
@@ -552,22 +552,22 @@ public class ScanConstraintFromLine {
 						if(variabile.startsWith(prefix)) {
 							index=nomi_var.indexOf(variabile);
 							if(arraysProb.array_sos[index]!=null) 
-								throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",variabile));
+								throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",variabile));
 							arraysProb.array_sos[index]=TYPE_VAR.INTEGER;
 							arraysProb.array_int[index]=1;
 							group.addVar(variabile.toUpperCase(), index);
 						}
 					}
-					if(group.size()==0)  throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg22")+prefix+"*");
+					if(group.size()==0)  throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg22")+prefix+"*");
 				}
 				else if(none_var.endsWith("*") && (typeSos==TYPE_SOS_GROUP.SOS2_INT)) { 
-					throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg21"));
+					throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg21"));
 				}
 				else { 
 					index=nomi_var.indexOf(none_var.toUpperCase());
-					if(index==-1 ) throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg15", none_var));
+					if(index==-1 ) throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg15", none_var));
 					if(arraysProb.array_sos[index]!=null) 
-						throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",none_var));
+						throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",none_var));
 					
 					arraysProb.array_sos[index]=TYPE_VAR.INTEGER;
 					arraysProb.array_int[index]=1;
@@ -576,11 +576,11 @@ public class ScanConstraintFromLine {
 			}	
 			if(typeSos==TYPE_SOS_GROUP.SOS1_INT) {
 				if(group.size() < 2) 
-					 throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg19"));
+					 throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg19"));
 			}
 			else if(typeSos==TYPE_SOS_GROUP.SOS2_INT) {
 				if(group.size() < 3) 
-					 throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg20"));
+					 throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg20"));
 			}
 			arraysProb.listSosGroup.add(group);
 		} 
@@ -595,7 +595,7 @@ public class ScanConstraintFromLine {
 			
 			String line2=line.replaceAll("\\s*(?i)(sos[12])\\s+", "").trim();
 			String[] tokens = line2.split("\\s*,\\s*");
-			if(tokens.length==0) throw new LPException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg13")+" "+line);
+			if(tokens.length==0) throw new ParseException(RB.getString("it.ssc.pl.milp.ScanConstraintFromString.msg13")+" "+line);
 			for(String none_var:tokens) {  
 				if(none_var.endsWith("*") && typeSos==TYPE_SOS_GROUP.SOS1) { 
 					String prefix=none_var.replace("*", "").toUpperCase();
@@ -603,21 +603,21 @@ public class ScanConstraintFromLine {
 						if(variabile.startsWith(prefix)) {
 							index=nomi_var.indexOf(variabile);
 							if(arraysProb.array_sos[index]!=null) 
-								throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",variabile));
+								throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",variabile));
 							arraysProb.array_sos[index]=TYPE_VAR.REAL;
 							group.addVar(variabile.toUpperCase(), index);
 						}
 					}
-					if(group.size()==0)  throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg22")+prefix+"*");
+					if(group.size()==0)  throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg22")+prefix+"*");
 				}
 				else if(none_var.endsWith("*") && (typeSos==TYPE_SOS_GROUP.SOS2)) { 
-					throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg21"));
+					throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg21"));
 				}
 				else { 
 					index=nomi_var.indexOf(none_var.toUpperCase());
-					if(index==-1 ) throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg15", none_var));
+					if(index==-1 ) throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg15", none_var));
 					if(arraysProb.array_sos[index]!=null) 
-						throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",none_var));
+						throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg14",none_var));
 					
 					arraysProb.array_sos[index]=TYPE_VAR.REAL;
 					group.addVar(none_var.toUpperCase(), index);
@@ -626,11 +626,11 @@ public class ScanConstraintFromLine {
 			
 			if(typeSos==TYPE_SOS_GROUP.SOS1) {
 				if(group.size() < 2) 
-					 throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg19"));
+					 throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg19"));
 			}
 			else if(typeSos==TYPE_SOS_GROUP.SOS2) {
 				if(group.size() < 3) 
-					 throw new LPException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg20"));
+					 throw new ParseException(RB.format("it.ssc.pl.milp.ScanConstraintFromString.msg20"));
 			}
 			arraysProb.listSosGroup.add(group);
 		} 

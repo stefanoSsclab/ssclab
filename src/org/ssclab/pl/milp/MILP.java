@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -71,6 +72,7 @@ public final class MILP {
      * Constructor of a MILP2 object for solving problems formulated in inequality text format.
      */
     public MILP(String pl_text) throws Exception {
+        Objects.requireNonNull(pl_text, "pl_text must not be null");
         BufferedReader br = null;
         ScanConstraintFromLine scanConst;
         ArrayList<String> listVar;
@@ -105,6 +107,7 @@ public final class MILP {
      * Constructor for use with the problem statement in MPS format stored in a String.
      */
     public MILP(String mps_input, FormatType format) throws Exception {
+        Objects.requireNonNull(mps_input, "mps_input must not be null");
         if (format != FormatType.MPS) {
             throw new LPException("FormatType must be MPS for this constructor");
         }
@@ -118,6 +121,7 @@ public final class MILP {
      * Constructor for use with the problem statement in MPS format stored in a file.
      */
     public MILP(Path path, FormatType format) throws Exception {
+        Objects.requireNonNull(path, "path must not be null");
         if (format != FormatType.MPS) {
             throw new LPException("FormatType must be MPS for this constructor");
         }
@@ -148,6 +152,7 @@ public final class MILP {
      * Constructor of a MILP2 object for solving problems formulated in inequality format contained in an external file.
      */
     public MILP(Path path) throws Exception {
+        Objects.requireNonNull(path, "path must not be null");
         BufferedReader br = null;
         ScanConstraintFromLine scanConst;
         ArrayList<String> listVar;
@@ -181,6 +186,10 @@ public final class MILP {
      * Constructor of a MILP2 object for solving problems expressed in matrix format.
      */
     public MILP(LinearObjectiveFunction fo, ArrayList<Constraint> constraints) throws Exception {
+        Objects.requireNonNull(fo, "LinearObjectiveFunction must not be null");
+        if (constraints == null) {
+            throw new LPException(RB.getString("it.ssc.pl.milp.LP.msg13"));
+        }
         PLProblem pl = CreatePLProblem.create(fo, constraints, true, null);
         pl.configureBinary();
         pl.configureSemicont();
@@ -191,13 +200,21 @@ public final class MILP {
      * Constructor of a MILP2 object for solving problems expressed in matrix format.
      */
     public MILP(LinearObjectiveFunction fo, ListConstraints constraints) throws Exception {
-        this(fo, constraints.getListConstraint());
+        this(fo, requireConstraints(constraints));
+    }
+
+    private static ArrayList<Constraint> requireConstraints(ListConstraints constraints) throws LPException {
+        if (constraints == null) {
+            throw new LPException(RB.getString("it.ssc.pl.milp.LP.msg13"));
+        }
+        return constraints.getListConstraint();
     }
 
     /**
      * Constructor of a MILP2 object for solving problems expressed in coefficient format.
      */
     public MILP(Input input) throws Exception {
+        Objects.requireNonNull(input, "Input must not be null");
         Session session = Context.createNewSession();
         PLProblem pl;
         try {
@@ -216,6 +233,8 @@ public final class MILP {
      * Constructor of a MILP2 object for solving problems expressed in coefficient format with an explicit session.
      */
     public MILP(Input input, Session session) throws Exception {
+        Objects.requireNonNull(input, "Input must not be null");
+        Objects.requireNonNull(session, "Session must not be null");
         DataSource ds = session.createDataSource(input);
         PLProblem pl = CreatePLProblem.create(ds, true);
         pl.configureBinary();
@@ -227,6 +246,8 @@ public final class MILP {
      * Constructor of a MILP2 object for solving problems expressed in sparse or coefficient format with an explicit session.
      */
     public MILP(Input input, Session session, FormatType format) throws Exception {
+        Objects.requireNonNull(input, "Input must not be null");
+        Objects.requireNonNull(session, "Session must not be null");
         DataSource ds = session.createDataSource(input);
         PLProblem pl;
         if (format == FormatType.SPARSE) {
@@ -245,6 +266,7 @@ public final class MILP {
      * Constructor of a MILP2 object for solving problems expressed in sparse or coefficient format.
      */
     public MILP(Input input, FormatType format) throws Exception {
+        Objects.requireNonNull(input, "Input must not be null");
         Session session = Context.createNewSession();
         PLProblem pl;
         try {
@@ -269,6 +291,7 @@ public final class MILP {
      * Constructor of a MILP2 object for solving problems formulated in JSON format.
      */
     public MILP(JsonProblem pl_json) throws Exception {
+        Objects.requireNonNull(pl_json, "JsonProblem must not be null");
         BufferedReader br = null;
         ArrayList<String> listVar;
         LinearObjectiveFunction fo;
@@ -310,21 +333,24 @@ public final class MILP {
     }
 
     public void setNumMaxSimplexs(int num_max_simplex) {
+        if (num_max_simplex <= 0) {
+            throw new IllegalArgumentException("num_max_simplex must be positive: " + num_max_simplex);
+        }
         this.numMaxSimplex = num_max_simplex;
     }
 
     public MILP setEpsilon(EPSILON epsilon) {
-        epsilons.epsilon = epsilon;
+        epsilons.epsilon = Objects.requireNonNull(epsilon, "epsilon must not be null");
         return this;
     }
 
     public MILP setCEpsilon(EPSILON cepsilon) {
-        epsilons.cepsilon = cepsilon;
+        epsilons.cepsilon = Objects.requireNonNull(cepsilon, "cepsilon must not be null");
         return this;
     }
 
     public MILP setIEpsilon(EPSILON iepsilon) {
-        epsilons.iepsilon = iepsilon;
+        epsilons.iepsilon = Objects.requireNonNull(iepsilon, "iepsilon must not be null");
         return this;
     }
 
@@ -345,13 +371,13 @@ public final class MILP {
     }
 
     public MILP setThreadsNumber(MILPThreadsNumber lpThreadsNumber) {
-        this.threadNumber = lpThreadsNumber;
+        this.threadNumber = Objects.requireNonNull(lpThreadsNumber, "lpThreadsNumber must not be null");
         return this;
     }
 
     @Deprecated
     public MILP setThreadNumber(MILPThreadsNumber lthreadNumber) {
-        this.threadNumber = lthreadNumber;
+        this.threadNumber = Objects.requireNonNull(lthreadNumber, "lthreadNumber must not be null");
         return this;
     }
 
@@ -449,14 +475,14 @@ public final class MILP {
 
     public Solution getSolution() throws SimplexException {
         if (this.optimalSolution == null) {
-            throw new SimplexException(RB.getString("it.ssc.pl.milp.LP.msg10"));
+            throw new SolutionNotAvailableException(RB.getString("it.ssc.pl.milp.LP.msg10"));
         }
         return this.optimalSolution;
     }
 
     public double[] getValuesSolution() throws SimplexException {
         if (this.optimalSolution == null) {
-            throw new SimplexException(RB.getString("it.ssc.pl.milp.LP.msg10"));
+            throw new SolutionNotAvailableException(RB.getString("it.ssc.pl.milp.LP.msg10"));
         }
         return this.optimalSolution.getValuesSolution();
     }
