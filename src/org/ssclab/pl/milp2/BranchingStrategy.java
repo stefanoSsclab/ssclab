@@ -115,7 +115,10 @@ public final class BranchingStrategy {
             if (model.varType[j] == MipModel.VAR_CONTINUOUS) {
                 continue;
             }
-            double v = xLp[j];
+            if (nodeUb[j] - nodeLb[j] <= config.intTol) {
+                continue;
+            }
+            double v = clamp(xLp[j], nodeLb[j], nodeUb[j]);
             double frac = v - Math.floor(v);
             if (frac > config.intTol && frac < 1.0 - config.intTol) {
                 fracVars.add(j);
@@ -128,7 +131,7 @@ public final class BranchingStrategy {
         // Fast path for single fractional variable
         if (fracVars.size() == 1) {
             int j = fracVars.get(0);
-            double v = xLp[j];
+            double v = clamp(xLp[j], nodeLb[j], nodeUb[j]);
             double fl = Math.floor(v);
             double cl = Math.ceil(v);
             double fDown = v - fl;
@@ -137,15 +140,17 @@ public final class BranchingStrategy {
             return BranchDecision.branchInt(j, v, fl, cl, dEst, uEst, dEst > uEst);
         }
 
+        // Precompute immutable score snapshot once per node (prevents TimSort contract violations
+        // when sibling threads update PseudoCostTable concurrently and avoids O(K log K) lock contention)
+        final double[] cachedScores = new double[model.numVars];
+        pseudoCosts.fillScores(fracVars, xLp, model.obj, cachedScores);
+
         // Sort fractional variables by pseudo-cost score descending (to prioritize strong candidates)
         Collections.sort(fracVars, new Comparator<Integer>() {
             @Override
             public int compare(Integer a, Integer b) {
-                double va = xLp[a];
-                double vb = xLp[b];
-                double sa = pseudoCosts.score(a, va - Math.floor(va), Math.abs(model.obj[a]));
-                double sb = pseudoCosts.score(b, vb - Math.floor(vb), Math.abs(model.obj[b]));
-                return Double.compare(sb, sa);
+                int cmp = Double.compare(cachedScores[b], cachedScores[a]);
+                return (cmp != 0) ? cmp : Integer.compare(a, b);
             }
         });
 
@@ -155,6 +160,7 @@ public final class BranchingStrategy {
         double bestUpObj = nodeObj;
 
         boolean useStrongBranching = config.enableStrongBranching
+                && solver != null
                 && model.numVars >= 4
                 && stats.lpSolves.get() < config.maxSimplexes / 2;
 
@@ -164,7 +170,7 @@ public final class BranchingStrategy {
 
         for (int k = 0; k < fracVars.size(); k++) {
             int j = fracVars.get(k);
-            double v = xLp[j];
+            double v = clamp(xLp[j], nodeLb[j], nodeUb[j]);
             double fl = Math.floor(v);
             double cl = Math.ceil(v);
             double fDown = v - fl;
@@ -188,12 +194,12 @@ public final class BranchingStrategy {
                 if (downFathomed && upFathomed) {
                     return BranchDecision.prune();
                 }
-                if (downFathomed) {
-                    nodeLb[j] = Math.max(nodeLb[j], cl);
+                if (downFathomed && cl > nodeLb[j] + 1e-9) {
+                    nodeLb[j] = cl;
                     return BranchDecision.resolveTightened();
                 }
-                if (upFathomed) {
-                    nodeUb[j] = Math.min(nodeUb[j], fl);
+                if (upFathomed && fl < nodeUb[j] - 1e-9) {
+                    nodeUb[j] = fl;
                     return BranchDecision.resolveTightened();
                 }
 
@@ -235,11 +241,17 @@ public final class BranchingStrategy {
             }
         }
 
-        double v = xLp[bestVar];
+        double v = clamp(xLp[bestVar], nodeLb[bestVar], nodeUb[bestVar]);
         double fl = Math.floor(v);
         double cl = Math.ceil(v);
         boolean preferUp = bestDownObj > bestUpObj;
         return BranchDecision.branchInt(bestVar, v, fl, cl, bestDownObj, bestUpObj, preferUp);
+    }
+
+    private static double clamp(double val, double lo, double hi) {
+        if (!Double.isInfinite(lo) && val < lo) return lo;
+        if (!Double.isInfinite(hi) && val > hi) return hi;
+        return val;
     }
 
     private static BranchDecision checkSosBranch(MipModel.SosConstraint sos, double[] xLp,

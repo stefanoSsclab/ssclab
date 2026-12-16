@@ -48,6 +48,24 @@ public final class PseudoCostTable {
     }
 
     public synchronized double score(int varIdx, double fracDown, double absCj) {
+        return scoreUnlocked(varIdx, fracDown, absCj);
+    }
+
+    /**
+     * Computes a consistent snapshot of pseudo-cost scores for all candidate variables
+     * under a single lock acquisition, preventing concurrent mutation during sorting
+     * and eliminating O(K log K) lock contention across worker threads.
+     */
+    public synchronized void fillScores(java.util.List<Integer> vars, double[] xLp, double[] obj, double[] outScores) {
+        for (int i = 0; i < vars.size(); i++) {
+            int j = vars.get(i);
+            double v = xLp[j];
+            double s = scoreUnlocked(j, v - Math.floor(v), Math.abs(obj[j]));
+            outScores[j] = Double.isNaN(s) ? 0.0 : s;
+        }
+    }
+
+    private double scoreUnlocked(int varIdx, double fracDown, double absCj) {
         double fracUp = 1.0 - fracDown;
         double avgD = (downCount[varIdx] > 0)
                 ? (downSum[varIdx] / downCount[varIdx])

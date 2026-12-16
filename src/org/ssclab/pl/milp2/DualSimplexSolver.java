@@ -606,6 +606,10 @@ public final class DualSimplexSolver {
                 // Re-run short Phase 1 + Phase 2 without perturbation
                 LpStatus p1 = runDualPhaseOne(Math.max(200, maxIter - totalIter));
                 if (p1 == LpStatus.UNBOUNDED) {
+                    LpStatus feasCheck = checkPrimalFeasibilityWithZeroCost(Math.max(200, maxIter - totalIter));
+                    if (feasCheck == LpStatus.INFEASIBLE) {
+                        return new LpResult(LpStatus.INFEASIBLE, Double.POSITIVE_INFINITY, null, null, totalIter);
+                    }
                     return new LpResult(LpStatus.UNBOUNDED, Double.NEGATIVE_INFINITY, null, null, totalIter);
                 } else if (p1 != LpStatus.OPTIMAL) {
                     return new LpResult(p1, Double.NaN, null, null, totalIter);
@@ -867,123 +871,157 @@ public final class DualSimplexSolver {
 
             matrix.computePivotRow(rhoWork, alphaWork, null);
 
-            // 3. Collect eligible nonbasic variables for ratio test
+            int ghostRejections = 0;
             int candCount = 0;
-            for (int j = 0; j < totalCols; j++) {
-                byte st = varStatus[j];
-                if (st == BasisSnapshot.BASIC || st == BasisSnapshot.FIXED) {
-                    continue;
-                }
-                double a = alphaWork[j];
-                double s = leaveDelta * a; // negative if AT_LOWER eligible, positive if AT_UPPER eligible
-                if (st == BasisSnapshot.AT_LOWER) {
-                    if (s < -pivTol) {
-                        double absA = -s;
-                        double r = Math.max(0.0, dj[j]) / absA;
-                        candCol[candCount] = j;
-                        candRatio[candCount] = r;
-                        candAbsAlpha[candCount] = absA;
-                        candOrder[candCount] = candCount;
-                        candCount++;
-                    }
-                } else if (st == BasisSnapshot.AT_UPPER) {
-                    if (s > pivTol) {
-                        double absA = s;
-                        double r = Math.max(0.0, -dj[j]) / absA;
-                        candCol[candCount] = j;
-                        candRatio[candCount] = r;
-                        candAbsAlpha[candCount] = absA;
-                        candOrder[candCount] = candCount;
-                        candCount++;
-                    }
-                } else if (st == BasisSnapshot.FREE) {
-                    double absA = Math.abs(s);
-                    if (absA > pivTol) {
-                        candCol[candCount] = j;
-                        candRatio[candCount] = 0.0;
-                        candAbsAlpha[candCount] = absA;
-                        candOrder[candCount] = candCount;
-                        candCount++;
-                    }
-                }
-            }
-
-            if (candCount == 0) {
-                // Retry after fresh refactorization before declaring infeasibility
-                if (lu.getEtaCount() > 0) {
-                    refactorizeAndComputeState();
-                    continue;
-                }
-                iterOut[0] = iter;
-                return LpStatus.INFEASIBLE;
-            }
-
-            // 4. BFRT + Harris two-pass selection
-            sortCandidatesByRatio(candCount);
-
-            double remainingInfeas = leaveInfeas;
             int numFlips = 0;
-            double thetaStop = candRatio[candOrder[0]];
+            int enterCol = 0;
+            double pivotAlpha = 0.0;
+            double pivotFtran = 0.0;
 
-            for (int k = 0; k < candCount; k++) {
-                int idx = candOrder[k];
-                int col = candCol[idx];
-                thetaStop = candRatio[idx];
-
-                boolean canFlip = varStatus[col] != BasisSnapshot.FREE
-                        && !Double.isInfinite(lb[col])
-                        && !Double.isInfinite(ub[col])
-                        && numFlips < 20;
-                if (canFlip) {
-                    double range = ub[col] - lb[col];
-                    double slopeReduction = candAbsAlpha[idx] * range;
-                    if (remainingInfeas - slopeReduction > pTol) {
-                        remainingInfeas -= slopeReduction;
-                        numFlips++;
+            while (true) {
+                // 3. Collect eligible nonbasic variables for ratio test
+                candCount = 0;
+                for (int j = 0; j < totalCols; j++) {
+                    byte st = varStatus[j];
+                    if (st == BasisSnapshot.BASIC || st == BasisSnapshot.FIXED) {
                         continue;
+                    }
+                    double a = alphaWork[j];
+                    double s = leaveDelta * a; // negative if AT_LOWER eligible, positive if AT_UPPER eligible
+                    if (st == BasisSnapshot.AT_LOWER) {
+                        if (s < -pivTol) {
+                            double absA = -s;
+                            double r = Math.max(0.0, dj[j]) / absA;
+                            candCol[candCount] = j;
+                            candRatio[candCount] = r;
+                            candAbsAlpha[candCount] = absA;
+                            candOrder[candCount] = candCount;
+                            candCount++;
+                        }
+                    } else if (st == BasisSnapshot.AT_UPPER) {
+                        if (s > pivTol) {
+                            double absA = s;
+                            double r = Math.max(0.0, -dj[j]) / absA;
+                            candCol[candCount] = j;
+                            candRatio[candCount] = r;
+                            candAbsAlpha[candCount] = absA;
+                            candOrder[candCount] = candCount;
+                            candCount++;
+                        }
+                    } else if (st == BasisSnapshot.FREE) {
+                        double absA = Math.abs(s);
+                        if (absA > pivTol) {
+                            candCol[candCount] = j;
+                            candRatio[candCount] = 0.0;
+                            candAbsAlpha[candCount] = absA;
+                            candOrder[candCount] = candCount;
+                            candCount++;
+                        }
+                    }
+                }
+
+                if (candCount == 0) {
+                    // Retry after fresh refactorization before declaring infeasibility
+                    if (lu.getEtaCount() > 0) {
+                        refactorizeAndComputeState();
+                        candCount = -1; // signal outer continue
+                        break;
+                    }
+                    iterOut[0] = iter;
+                    return LpStatus.INFEASIBLE;
+                }
+
+                // 4. BFRT + Harris two-pass selection
+                sortCandidatesByRatio(candCount);
+
+                double remainingInfeas = leaveInfeas;
+                numFlips = 0;
+                double thetaStop = candRatio[candOrder[0]];
+
+                for (int k = 0; k < candCount; k++) {
+                    int idx = candOrder[k];
+                    int col = candCol[idx];
+                    thetaStop = candRatio[idx];
+
+                    boolean canFlip = varStatus[col] != BasisSnapshot.FREE
+                            && !Double.isInfinite(lb[col])
+                            && !Double.isInfinite(ub[col])
+                            && numFlips < 20;
+                    if (canFlip) {
+                        double range = ub[col] - lb[col];
+                        double slopeReduction = candAbsAlpha[idx] * range;
+                        if (remainingInfeas - slopeReduction > pTol) {
+                            remainingInfeas -= slopeReduction;
+                            numFlips++;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                if (numFlips >= candCount) {
+                    if (lu.getEtaCount() > 0) {
+                        refactorizeAndComputeState();
+                        candCount = -1; // signal outer continue
+                        break;
+                    }
+                    iterOut[0] = iter;
+                    return LpStatus.INFEASIBLE;
+                }
+
+                // Harris Pass 2 among remaining candidates (k >= numFlips) within relaxed threshold
+                int enterIdx = candOrder[numFlips];
+                double bestAbsAlpha = candAbsAlpha[enterIdx];
+                for (int k = numFlips + 1; k < candCount; k++) {
+                    int idx = candOrder[k];
+                    int col = candCol[idx];
+                    double dAbs = (varStatus[col] == BasisSnapshot.FREE) ? 0.0
+                            : (varStatus[col] == BasisSnapshot.AT_LOWER ? dj[col] : -dj[col]);
+                    double relaxedRatio = Math.max(0.0, dAbs - dTol) / candAbsAlpha[idx];
+                    if (relaxedRatio <= thetaStop + 1e-12) {
+                        if (candAbsAlpha[idx] > bestAbsAlpha) {
+                            bestAbsAlpha = candAbsAlpha[idx];
+                            enterIdx = idx;
+                        }
+                    } else if (candRatio[idx] > thetaStop + dTol / pivTol) {
+                        break;
+                    }
+                }
+
+                enterCol = candCol[enterIdx];
+                pivotAlpha = alphaWork[enterCol];
+
+                // 5. FTRAN entering column a_enterCol -> ftranWork
+                matrix.extractCol(enterCol, ftranWork);
+                lu.ftran(ftranWork);
+                pivotFtran = ftranWork[leaveRow];
+
+                // Stability check: verify FTRAN pivot matches BTRAN pivot and remains eligible
+                double pivTolRel = Math.max(1e-8, 1e-5 * Math.max(Math.abs(pivotAlpha), Math.abs(pivotFtran)));
+                double sFtran = leaveDelta * pivotFtran;
+                boolean ftranIneligible = (varStatus[enterCol] == BasisSnapshot.AT_LOWER && sFtran > -pivTol)
+                        || (varStatus[enterCol] == BasisSnapshot.AT_UPPER && sFtran < pivTol)
+                        || (varStatus[enterCol] == BasisSnapshot.FREE && Math.abs(sFtran) < pivTol);
+                if (ftranIneligible || Math.abs(pivotFtran - pivotAlpha) > pivTolRel) {
+                    if (lu.getEtaCount() > 0) {
+                        refactorizeAndComputeState();
+                        candCount = -1; // signal outer continue
+                        break;
+                    }
+                    if (ftranIneligible) {
+                        if (ghostRejections < 4) {
+                            alphaWork[enterCol] = 0.0;
+                            ghostRejections++;
+                            continue;
+                        }
+                        iterOut[0] = iter;
+                        return LpStatus.NUMERICAL_ERROR;
                     }
                 }
                 break;
             }
-
-            // Harris Pass 2 among remaining candidates (k >= numFlips) within relaxed threshold
-            int enterIdx = candOrder[numFlips];
-            double bestAbsAlpha = candAbsAlpha[enterIdx];
-            for (int k = numFlips + 1; k < candCount; k++) {
-                int idx = candOrder[k];
-                int col = candCol[idx];
-                double dAbs = (varStatus[col] == BasisSnapshot.FREE) ? 0.0
-                        : (varStatus[col] == BasisSnapshot.AT_LOWER ? dj[col] : -dj[col]);
-                double relaxedRatio = Math.max(0.0, dAbs - dTol) / candAbsAlpha[idx];
-                if (relaxedRatio <= thetaStop + 1e-12) {
-                    if (candAbsAlpha[idx] > bestAbsAlpha) {
-                        bestAbsAlpha = candAbsAlpha[idx];
-                        enterIdx = idx;
-                    }
-                } else if (candRatio[idx] > thetaStop + dTol / pivTol) {
-                    break;
-                }
-            }
-
-            int enterCol = candCol[enterIdx];
-            double pivotAlpha = alphaWork[enterCol];
-
-            // 5. FTRAN entering column a_enterCol -> ftranWork
-            matrix.extractCol(enterCol, ftranWork);
-            lu.ftran(ftranWork);
-            double pivotFtran = ftranWork[leaveRow];
-
-            // Stability check: verify FTRAN pivot matches BTRAN pivot
-            double pivTolRel = Math.max(1e-8, 1e-5 * Math.max(Math.abs(pivotAlpha), Math.abs(pivotFtran)));
-            if (Math.abs(pivotFtran) < pivTol || Math.abs(pivotFtran - pivotAlpha) > pivTolRel) {
-                if (lu.getEtaCount() > 0) {
-                    refactorizeAndComputeState();
-                    continue;
-                }
-                if (Math.abs(pivotFtran) < 1e-11) {
-                    iterOut[0] = iter;
-                    return LpStatus.NUMERICAL_ERROR;
-                }
+            if (candCount < 0) {
+                continue;
             }
 
             // Compute dual step theta >= 0

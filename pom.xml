@@ -4,7 +4,7 @@
 	<modelVersion>4.0.0</modelVersion>
 	<groupId>org.ssclab</groupId> 
 	<artifactId>SSC-LP</artifactId> 
-	<version>5.0.2</version>
+	<version>5.0.4</version>
 	<name>SSC LP Solver</name>
 	<description>Library for linear programming</description>
 	<url>https://www.ssclab.org/</url>
@@ -146,8 +146,8 @@
 				</executions>
 			</plugin>
 
-			<!--
-			-->
+			<!--   -->
+			
 			<plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>
@@ -171,18 +171,11 @@
                     </execution>
                 </executions>
             </plugin>
+            
+           
 		
-
-			<!--
-			<plugin>
-				<groupId>com.github.spotbugs</groupId>
-				<artifactId>spotbugs-maven-plugin</artifactId>
-				<version>4.8.6.6</version>
-			</plugin>
-			-->
-
 		
-		<!--		
+		<!--	 	
 			<plugin>
 				<groupId>org.sonatype.central</groupId>
 				<artifactId>central-publishing-maven-plugin</artifactId>
@@ -195,7 +188,7 @@
 				</configuration>
 			</plugin>
 				
- -->
+-->
 		
 		</plugins>
 	</build>

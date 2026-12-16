@@ -14,5 +14,5 @@ Add the following dependency to your `pom.xml`:
 <dependency>
     <groupId>org.ssclab</groupId>
     <artifactId>SSC-LP</artifactId>
-    <version>5.0.2</version>
+    <version>5.0.4</version>
 </dependency>

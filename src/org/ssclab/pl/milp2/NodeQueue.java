@@ -93,6 +93,22 @@ public final class NodeQueue {
         }
     }
 
+    /**
+     * Immediately stops all workers and clears queued nodes to release heap memory on abort/OOM.
+     */
+    public void clearOnAbort() {
+        lock.lock();
+        try {
+            stopRequested = true;
+            bestBoundQueue.clear();
+            bestEstimateQueue.clear();
+            liveNodes = 0;
+            nodeAvailable.signalAll();
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public boolean isStopRequested() {
         return stopRequested;
     }
@@ -153,6 +169,7 @@ public final class NodeQueue {
     private SearchNode pollValidNodeLocked() {
         boolean useEstimate = !hasIncumbent || justTakeFeasible || ((popCounter % 5) == 0);
         PriorityQueue<SearchNode> primary = useEstimate ? bestEstimateQueue : bestBoundQueue;
+        PriorityQueue<SearchNode> secondary = useEstimate ? bestBoundQueue : bestEstimateQueue;
         while (!primary.isEmpty()) {
             SearchNode node = primary.poll();
             if (node.removed) {
@@ -164,6 +181,17 @@ public final class NodeQueue {
                 continue;
             }
             popCounter++;
+            while (!secondary.isEmpty() && secondary.peek().removed) {
+                secondary.poll();
+            }
+            // Amortized O(1) compaction of lazy-deleted tombstones so dead nodes never leak heap memory
+            int sweepThreshold = 2 * Math.max(1024, liveNodes);
+            if (secondary.size() > sweepThreshold) {
+                secondary.removeIf(n -> n.removed);
+            }
+            if (primary.size() > sweepThreshold) {
+                primary.removeIf(n -> n.removed);
+            }
             return node;
         }
         // Drain stale entries in secondary queue if primary became empty

@@ -8,6 +8,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.ssclab.pl.milp.SolutionType;
 
@@ -52,6 +53,9 @@ public final class BranchAndCutSolver {
     private volatile double globalCutoff = Double.POSITIVE_INFINITY;
     private final AtomicBoolean hitMaxSimplex = new AtomicBoolean(false);
     private final AtomicBoolean workerError = new AtomicBoolean(false);
+    private final AtomicReference<Throwable> workerFailure = new AtomicReference<>(null);
+    private volatile double minUnresolvedBound = Double.POSITIVE_INFINITY;
+    private final Object unresolvedLock = new Object();
     private DualSimplexSolver polishSolver;
     private BasisSnapshot polishBaseSnap;
 
@@ -88,25 +92,36 @@ public final class BranchAndCutSolver {
         if (origRoot.status == DualSimplexSolver.LpStatus.ITERATION_LIMIT) {
             return new SolveOutcome(SolutionType.MAX_ITERATIUM, null, null, stats);
         }
-        if (origRoot.status != DualSimplexSolver.LpStatus.OPTIMAL) {
-            return new SolveOutcome(SolutionType.VUOTUM, null, null, stats);
+        if (origRoot.status != DualSimplexSolver.LpStatus.OPTIMAL || origRoot.primalValues == null) {
+            origRoot = solveModelLpFallback(originalModel, originalModel.lb, originalModel.ub, Double.NEGATIVE_INFINITY);
+            if (origRoot.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
+                return new SolveOutcome(SolutionType.VUOTUM, null, null, stats);
+            }
+            if (origRoot.status == DualSimplexSolver.LpStatus.UNBOUNDED) {
+                return new SolveOutcome(SolutionType.ILLIMITATUM, null, null, stats);
+            }
+            if (origRoot.status == DualSimplexSolver.LpStatus.ITERATION_LIMIT) {
+                return new SolveOutcome(SolutionType.MAX_ITERATIUM, null, null, stats);
+            }
         }
 
-        relaxedValues = Arrays.copyOf(origRoot.primalValues, originalModel.numVars);
-        stats.rootRelaxedObj = originalModel.toOriginalObjective(origRoot.objVal);
-        this.polishSolver = origSolver;
-        this.polishBaseSnap = origRoot.basis;
+        if (origRoot.status == DualSimplexSolver.LpStatus.OPTIMAL) {
+            relaxedValues = Arrays.copyOf(origRoot.primalValues, originalModel.numVars);
+            stats.rootRelaxedObj = originalModel.toOriginalObjective(origRoot.objVal);
+            this.polishSolver = origSolver;
+            this.polishBaseSnap = origRoot.basis;
 
-        // Check if relaxed solution is already integer/SOS/semicont feasible (MUST verify BEFORE snapping!)
-        if (originalModel.verifyFeasibility(relaxedValues, config)) {
-            double[] polished = polishFixedIntegerSolution(relaxedValues);
-            incumbentValues = (polished != null) ? polished : Arrays.copyOf(relaxedValues, originalModel.numVars);
-            double obj = originalModel.evaluateOriginalObjective(incumbentValues);
-            incumbentInternalObj = originalModel.toInternalObjective(obj);
-            stats.incumbentObj = obj;
-            stats.bestBound = obj;
-            SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
-            return new SolveOutcome(st, relaxedValues, incumbentValues, stats);
+            // Check if relaxed solution is already integer/SOS/semicont feasible (MUST verify BEFORE snapping!)
+            if (originalModel.verifyFeasibility(relaxedValues, config)) {
+                double[] polished = polishFixedIntegerSolution(relaxedValues);
+                incumbentValues = (polished != null) ? polished : Arrays.copyOf(relaxedValues, originalModel.numVars);
+                double obj = originalModel.evaluateOriginalObjective(incumbentValues);
+                incumbentInternalObj = originalModel.toInternalObjective(obj);
+                stats.incumbentObj = obj;
+                stats.bestBound = obj;
+                SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
+                return new SolveOutcome(st, relaxedValues, incumbentValues, stats);
+            }
         }
 
         if (stats.lpSolves.get() >= config.maxSimplexes) {
@@ -157,8 +172,23 @@ public final class BranchAndCutSolver {
         if (pRoot.status == DualSimplexSolver.LpStatus.UNBOUNDED) {
             return new SolveOutcome(SolutionType.ILLIMITATUM, relaxedValues, null, stats);
         }
-        if (pRoot.status != DualSimplexSolver.LpStatus.OPTIMAL) {
+        if (pRoot.status == DualSimplexSolver.LpStatus.ITERATION_LIMIT) {
             return new SolveOutcome(SolutionType.MAX_ITERATIUM, relaxedValues, null, stats);
+        }
+        if (pRoot.status != DualSimplexSolver.LpStatus.OPTIMAL || pRoot.primalValues == null) {
+            pRoot = solveModelLpFallback(pModel, pModel.lb, pModel.ub, Double.NEGATIVE_INFINITY);
+            if (pRoot.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
+                return new SolveOutcome(SolutionType.VUOTUM, relaxedValues, null, stats);
+            }
+            if (pRoot.status == DualSimplexSolver.LpStatus.UNBOUNDED) {
+                return new SolveOutcome(SolutionType.ILLIMITATUM, relaxedValues, null, stats);
+            }
+            if (pRoot.status == DualSimplexSolver.LpStatus.ITERATION_LIMIT) {
+                return new SolveOutcome(SolutionType.MAX_ITERATIUM, relaxedValues, null, stats);
+            }
+            if (pRoot.status != DualSimplexSolver.LpStatus.OPTIMAL || pRoot.primalValues == null) {
+                throw new IllegalStateException("Unrecoverable numerical error at presolved root LP: " + pRoot.status);
+            }
         }
 
         double[] rootLb = pModel.copyLb();
@@ -187,7 +217,7 @@ public final class BranchAndCutSolver {
 
         // 4. Root Cut Loop
         List<Cut> rootCuts = new ArrayList<>();
-        if (config.enableCuts && pModel.numRows > 0 && pModel.hasIntegerOrBinaryVars()) {
+        if (config.enableCuts && pRoot.basis != null && pModel.numRows > 0 && pModel.hasIntegerOrBinaryVars()) {
             CutManager rootCutMgr = new CutManager(pModel, config, conflictGraph, vubMap, stats);
             double prevObj = pRoot.objVal;
             int stallCount = 0;
@@ -289,7 +319,7 @@ public final class BranchAndCutSolver {
 
         // Create initial branch children from root LP solution
         DualSimplexSolver treeRootSolver = new DualSimplexSolver(treeModel, config);
-        BasisSnapshot rootSnap = (rootCuts.isEmpty() || pRoot.basis.numRows == treeModel.numRows)
+        BasisSnapshot rootSnap = (rootCuts.isEmpty() || (pRoot.basis != null && pRoot.basis.numRows == treeModel.numRows))
                 ? pRoot.basis
                 : null;
         if (rootSnap != null) {
@@ -298,12 +328,13 @@ public final class BranchAndCutSolver {
         }
 
         BranchingStrategy.BranchDecision rootDec = BranchingStrategy.selectBranch(
-                treeModel, treeRootSolver, pseudoCosts,
+                treeModel, (rootSnap != null ? treeRootSolver : null), pseudoCosts,
                 pRoot.primalValues, rootLb, rootUb, pRoot.objVal, globalCutoff, 0, config, stats);
 
         if (rootDec == null) {
             double[] orig = postMap.unmapSolution(pRoot.primalValues);
-            if (originalModel.verifyFeasibility(orig, config) && tryUpdateIncumbent(orig, false)) {
+            if ((originalModel.verifyFeasibility(orig, config) && tryUpdateIncumbent(orig, false))
+                    || tryPolishAndUpdateIncumbent(orig)) {
                 stats.bestBound = stats.incumbentObj;
                 return new SolveOutcome(config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM,
                         relaxedValues, incumbentValues, stats);
@@ -342,8 +373,13 @@ public final class BranchAndCutSolver {
                             try {
                                 runWorkerLoop(false);
                             } catch (Throwable t) {
+                                workerFailure.compareAndSet(null, t);
                                 workerError.set(true);
-                                queue.requestStop();
+                                if (t instanceof OutOfMemoryError) {
+                                    queue.clearOnAbort();
+                                } else {
+                                    queue.requestStop();
+                                }
                             } finally {
                                 latch.countDown();
                             }
@@ -353,17 +389,42 @@ public final class BranchAndCutSolver {
                 latch.await();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                workerFailure.compareAndSet(null, new RuntimeException("Branch-and-Cut interrupted", e));
+                workerError.set(true);
                 queue.requestStop();
             } finally {
                 pool.shutdownNow();
             }
         }
 
+        Throwable err = workerFailure.get();
+        if (err != null) {
+            if (err instanceof Error) {
+                throw (Error) err;
+            }
+            if (err instanceof RuntimeException) {
+                throw (RuntimeException) err;
+            }
+            throw new RuntimeException("Worker failure in Branch-and-Cut", err);
+        }
+
         if (hitMaxSimplex.get()) {
             return new SolveOutcome(SolutionType.MAX_NUM_SIMPLEX, relaxedValues, incumbentValues, stats);
         }
+        double unresolvedBnd = minUnresolvedBound;
+        if (unresolvedBnd < Double.POSITIVE_INFINITY) {
+            boolean prunedByIncumbent = (incumbentValues != null) && (unresolvedBnd >= globalCutoff - 1e-9);
+            if (!prunedByIncumbent) {
+                if (config.justTakeFeasible && incumbentValues != null) {
+                    return new SolveOutcome(SolutionType.FEASIBLE, relaxedValues, incumbentValues, stats);
+                }
+                throw new IllegalStateException(
+                        "Unrecoverable numerical error in Branch-and-Cut LP relaxation (unresolvedBound="
+                                + unresolvedBnd + ", cutoff=" + globalCutoff + ")");
+            }
+        }
         if (incumbentValues != null) {
-            stats.bestBound = config.justTakeFeasible ? stats.incumbentObj : stats.incumbentObj;
+            stats.bestBound = stats.incumbentObj;
             SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
             return new SolveOutcome(st, relaxedValues, incumbentValues, stats);
         }
@@ -412,11 +473,31 @@ public final class BranchAndCutSolver {
                     stats.simplexIterations.addAndGet(res.iterations);
                     stats.nodesExplored.incrementAndGet();
 
+                    // Retry once from a clean all-logical basis if warm-start encountered numerical trouble
+                    if (res.status != DualSimplexSolver.LpStatus.OPTIMAL
+                            && res.status != DualSimplexSolver.LpStatus.INFEASIBLE
+                            && (current.basis != null || hotLuAvailable)) {
+                        tLp = System.nanoTime();
+                        res = solver.warmStartSolve(null, current.lb, current.ub, config.maxLpIterations, false);
+                        stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+                        stats.lpSolves.incrementAndGet();
+                        stats.simplexIterations.addAndGet(res.iterations);
+                        hotLuAvailable = false;
+                    }
+
+                    // If still non-optimal (e.g. dual numerical error or spurious unboundedness), test pure primal feasibility (c = 0)
+                    if (res.status != DualSimplexSolver.LpStatus.OPTIMAL
+                            && res.status != DualSimplexSolver.LpStatus.INFEASIBLE) {
+                        res = recoverWithFeasibilityCheck(solver, current);
+                        hotLuAvailable = false;
+                    }
+
                     if (res.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
                         stats.nodesPrunedByInfeasibility.incrementAndGet();
                         break;
                     }
                     if (res.status != DualSimplexSolver.LpStatus.OPTIMAL) {
+                        recordUnresolvedNode(current.parentBound);
                         break;
                     }
 
@@ -432,7 +513,7 @@ public final class BranchAndCutSolver {
                     }
 
                     // Optional shallow-depth tree cuts
-                    if (cutMgr != null && current.depth <= config.maxCutDepthTree && config.maxCutRoundsTree > 0) {
+                    if (cutMgr != null && res.basis != null && current.depth <= config.maxCutDepthTree && config.maxCutRoundsTree > 0) {
                         List<Cut> nodeCuts = cutMgr.separate(solver, res.primalValues, current.lb, current.ub, false);
                         if (!nodeCuts.isEmpty()) {
                             tLp = System.nanoTime();
@@ -475,14 +556,14 @@ public final class BranchAndCutSolver {
 
                     // Branching decision
                     BranchingStrategy.BranchDecision dec = BranchingStrategy.selectBranch(
-                            treeModel, solver, pseudoCosts,
+                            treeModel, (res.basis != null ? solver : null), pseudoCosts,
                             res.primalValues, current.lb, current.ub, res.objVal,
                             globalCutoff, current.depth, config, stats);
 
                     if (dec == null) {
-                        // All integer/SOS/semicont conditions satisfied in treeModel; verify in originalModel
-                        if (originalModel.verifyFeasibility(origCand, config)) {
-                            tryUpdateIncumbent(origCand, false);
+                        // All integer/SOS/semicont conditions satisfied in treeModel; verify/polish in originalModel
+                        if (!(originalModel.verifyFeasibility(origCand, config) && tryUpdateIncumbent(origCand, false))) {
+                            tryPolishAndUpdateIncumbent(origCand);
                         }
                         break;
                     }
@@ -508,7 +589,7 @@ public final class BranchAndCutSolver {
                     if (primaryChild != null && plungeDepth < config.maxPlungeDepth) {
                         current = primaryChild;
                         plungeDepth++;
-                        hotLuAvailable = (solver.getNumRows() == baseTreeRows);
+                        hotLuAvailable = (res.basis != null && solver.getNumRows() == baseTreeRows);
                     } else {
                         if (primaryChild != null) {
                             queue.push(primaryChild);
@@ -617,6 +698,113 @@ public final class BranchAndCutSolver {
         }
 
         return new SearchNode[] { null, null };
+    }
+
+    /**
+     * Resolves ambiguous non-optimal LP outcomes (NUMERICAL_ERROR / UNBOUNDED) at a B&C node
+     * by checking pure primal feasibility with zero objective on the node's bounds.
+     */
+    private DualSimplexSolver.LpResult recoverWithFeasibilityCheck(DualSimplexSolver solver, SearchNode node) {
+        return solveModelLpFallback(treeModel, node.lb, node.ub, node.parentBound);
+    }
+
+    private DualSimplexSolver.LpResult solveModelLpFallback(
+            MipModel baseModel, double[] lb, double[] ub, double parentBound) {
+        int n = baseModel.numVars;
+        // Build continuous LP relaxation and solve with LpSolver (continuous FBBT + Ruiz equilibration scaling)
+        byte[] allCont = new byte[n];
+        boolean[] noSemi = new boolean[n];
+        double[] zeroArr = new double[n];
+        MipModel localContModel = new MipModel(
+                n, baseModel.numRows, baseModel.maximize, baseModel.obj, baseModel.objOffset,
+                Arrays.copyOf(lb, n), Arrays.copyOf(ub, n), allCont,
+                noSemi, zeroArr, zeroArr,
+                baseModel.varNames, baseModel.rowColIdx, baseModel.rowVal,
+                baseModel.rowLhs, baseModel.rowRhs, java.util.Collections.<MipModel.SosConstraint>emptyList());
+
+        long tLp = System.nanoTime();
+        LpSolver scaledLp = new LpSolver(localContModel, config);
+        LpSolver.LpOutcome out = scaledLp.solve();
+        stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+        stats.lpSolves.incrementAndGet();
+        stats.simplexIterations.addAndGet(out.iterations);
+
+        // Genuine LP infeasibility (either continuous presolve or Ruiz-scaled dual simplex with maxError == 0.0)
+        if (out.status == SolutionType.VUOTUM && !Double.isInfinite(out.maxError)) {
+            return new DualSimplexSolver.LpResult(
+                    DualSimplexSolver.LpStatus.INFEASIBLE, Double.POSITIVE_INFINITY, null, null, out.iterations);
+        }
+        if (out.status == SolutionType.ILLIMITATUM) {
+            return new DualSimplexSolver.LpResult(
+                    DualSimplexSolver.LpStatus.UNBOUNDED, Double.NEGATIVE_INFINITY, null, null, out.iterations);
+        }
+        if (out.status == SolutionType.MAX_ITERATIUM) {
+            return new DualSimplexSolver.LpResult(
+                    DualSimplexSolver.LpStatus.ITERATION_LIMIT, Double.NaN, null, null, out.iterations);
+        }
+        if ((out.status == SolutionType.OPTIMUM || out.status == SolutionType.FEASIBLE)
+                && out.solutionValues != null && !Double.isInfinite(out.maxError)) {
+            double origSenseObj = localContModel.evaluateOriginalObjective(out.solutionValues);
+            double internalObj = localContModel.toInternalObjective(origSenseObj);
+            double validBound = Math.max(parentBound, internalObj - 1e-7 * (1.0 + Math.abs(internalObj)));
+            return new DualSimplexSolver.LpResult(
+                    DualSimplexSolver.LpStatus.OPTIMAL,
+                    validBound,
+                    out.solutionValues,
+                    null,
+                    out.iterations);
+        }
+        // Fallback 2: pure primal feasibility check with zero objective (c = 0, no Dual Phase 1)
+        tLp = System.nanoTime();
+        SolverConfig feasCfg = config.withJustTakeFeasible(true);
+        LpSolver.LpOutcome feasOut = new LpSolver(localContModel, feasCfg).solve();
+        stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+        stats.lpSolves.incrementAndGet();
+        stats.simplexIterations.addAndGet(feasOut.iterations);
+
+        int totalIters = out.iterations + feasOut.iterations;
+        if (feasOut.status == SolutionType.VUOTUM && !Double.isInfinite(feasOut.maxError)) {
+            return new DualSimplexSolver.LpResult(
+                    DualSimplexSolver.LpStatus.INFEASIBLE, Double.POSITIVE_INFINITY, null, null, totalIters);
+        }
+        if (parentBound > Double.NEGATIVE_INFINITY
+                && (feasOut.status == SolutionType.FEASIBLE || feasOut.status == SolutionType.OPTIMUM)
+                && feasOut.solutionValues != null && !Double.isInfinite(feasOut.maxError)) {
+            return new DualSimplexSolver.LpResult(
+                    DualSimplexSolver.LpStatus.OPTIMAL,
+                    parentBound,
+                    feasOut.solutionValues,
+                    null,
+                    totalIters);
+        }
+        return new DualSimplexSolver.LpResult(
+                DualSimplexSolver.LpStatus.NUMERICAL_ERROR, Double.NaN, null, null, totalIters);
+    }
+
+    private void recordUnresolvedNode(double parentBound) {
+        synchronized (unresolvedLock) {
+            if (parentBound < minUnresolvedBound) {
+                minUnresolvedBound = parentBound;
+            }
+        }
+    }
+
+    private synchronized boolean tryPolishAndUpdateIncumbent(double[] origX) {
+        if (origX == null) {
+            return false;
+        }
+        for (int j = 0; j < originalModel.numVars; j++) {
+            if (originalModel.varType[j] != MipModel.VAR_CONTINUOUS) {
+                if (Math.abs(origX[j] - Math.rint(origX[j])) > 1e-3) {
+                    return false;
+                }
+            }
+        }
+        double[] candidate = polishFixedIntegerSolution(origX);
+        if (candidate == null) {
+            return false;
+        }
+        return tryUpdateIncumbent(candidate, false);
     }
 
     private synchronized boolean tryUpdateIncumbent(double[] origX, boolean fromHeuristic) {

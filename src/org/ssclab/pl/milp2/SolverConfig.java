@@ -59,4 +59,26 @@ public final class SolverConfig {
         this.maxLpIterations = maxLpIterations;
         this.justTakeFeasible = justTakeFeasible;
     }
+
+    private SolverConfig(SolverConfig src, int numThreads, boolean justTakeFeasible) {
+        this.primalTol = src.primalTol;
+        this.dualTol = src.dualTol;
+        this.intTol = src.intTol;
+        this.feasCheckTol = src.feasCheckTol;
+        this.pivotTol = src.pivotTol;
+        this.zeroTol = src.zeroTol;
+        this.zeroReducedCostTol = src.zeroReducedCostTol;
+        this.numThreads = Math.max(1, numThreads);
+        this.maxSimplexes = src.maxSimplexes;
+        this.maxLpIterations = src.maxLpIterations;
+        this.justTakeFeasible = justTakeFeasible;
+        this.enablePresolve = src.enablePresolve;
+        this.enableCuts = src.enableCuts;
+        this.enableHeuristics = src.enableHeuristics;
+        this.enableStrongBranching = src.enableStrongBranching;
+    }
+
+    SolverConfig withJustTakeFeasible(boolean justTakeFeasible) {
+        return new SolverConfig(this, 1, justTakeFeasible);
+    }
 }
