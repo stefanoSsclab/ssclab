@@ -11,6 +11,9 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 public final class NodeQueue {
 
+    public static final int MEMORY_DFS_THRESHOLD = 150_000;
+    private static final long HEAP_PRESSURE_BYTES = (long) (Runtime.getRuntime().maxMemory() * 0.55);
+
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition nodeAvailable = lock.newCondition();
 
@@ -18,6 +21,9 @@ public final class NodeQueue {
     private final PriorityQueue<SearchNode> bestEstimateQueue;
 
     private int liveNodes;
+    private volatile int approxLiveNodes;
+    private volatile boolean heapPressure;
+    private long memCheckCounter;
     private int activeWorkers;
     private long popCounter;
     private volatile boolean stopRequested;
@@ -65,6 +71,10 @@ public final class NodeQueue {
             bestBoundQueue.add(node);
             bestEstimateQueue.add(node);
             liveNodes++;
+            approxLiveNodes = liveNodes;
+            if ((++memCheckCounter & 1023L) == 0L) {
+                refreshHeapPressure();
+            }
             nodeAvailable.signal();
         } finally {
             lock.unlock();
@@ -103,6 +113,7 @@ public final class NodeQueue {
             bestBoundQueue.clear();
             bestEstimateQueue.clear();
             liveNodes = 0;
+            approxLiveNodes = 0;
             nodeAvailable.signalAll();
         } finally {
             lock.unlock();
@@ -111,6 +122,24 @@ public final class NodeQueue {
 
     public boolean isStopRequested() {
         return stopRequested;
+    }
+
+    public int getLiveNodes() {
+        return approxLiveNodes;
+    }
+
+    public boolean shouldDropBasis() {
+        return heapPressure;
+    }
+
+    public boolean isMemorySavingMode() {
+        return approxLiveNodes >= MEMORY_DFS_THRESHOLD || heapPressure;
+    }
+
+    private void refreshHeapPressure() {
+        Runtime rt = Runtime.getRuntime();
+        long used = rt.totalMemory() - rt.freeMemory();
+        heapPressure = used > HEAP_PRESSURE_BYTES;
     }
 
     public void markWorkerActive() {
@@ -177,10 +206,14 @@ public final class NodeQueue {
             }
             node.removed = true;
             liveNodes--;
+            approxLiveNodes = liveNodes;
             if (node.parentBound >= globalCutoff - 1e-9) {
                 continue;
             }
             popCounter++;
+            if ((popCounter & 1023L) == 0L) {
+                refreshHeapPressure();
+            }
             while (!secondary.isEmpty() && secondary.peek().removed) {
                 secondary.poll();
             }
@@ -198,6 +231,7 @@ public final class NodeQueue {
         bestBoundQueue.clear();
         bestEstimateQueue.clear();
         liveNodes = 0;
+        approxLiveNodes = 0;
         return null;
     }
 

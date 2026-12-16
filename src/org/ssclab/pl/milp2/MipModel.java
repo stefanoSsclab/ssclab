@@ -60,6 +60,9 @@ public final class MipModel {
 
     public final List<SosConstraint> sosConstraints;
 
+    private int[] cachedUpLocks;
+    private int[] cachedDownLocks;
+
     public MipModel(
             int numVars,
             int numRows,
@@ -179,6 +182,80 @@ public final class MipModel {
                 x[j] = 0.0;
             }
         }
+    }
+
+    /**
+     * Fast O(n) discrete feasibility check (integrality & semicontinuity only, breaking on first violation)
+     * to avoid unmapping and full original-model row verification at fractional B&C nodes.
+     */
+    public boolean isDiscreteFeasible(double[] x, SolverConfig cfg) {
+        if (x == null || x.length < numVars) {
+            return false;
+        }
+        double iTol = cfg.intTol;
+        double pTol = cfg.primalTol;
+        for (int j = 0; j < numVars; j++) {
+            byte vt = varType[j];
+            double v = x[j];
+            if (vt == VAR_BINARY) {
+                if (Math.abs(v) > iTol && Math.abs(v - 1.0) > iTol) {
+                    return false;
+                }
+            } else if (vt == VAR_INTEGER) {
+                if (Math.abs(v - Math.rint(v)) > iTol) {
+                    return false;
+                }
+            }
+            if (isSemicont[j]) {
+                if (v > pTol && v < semiLower[j] - pTol) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Precomputes and caches variable up/down constraint locks once for lock-guided rounding.
+     */
+    public synchronized void ensureLocksComputed() {
+        if (cachedUpLocks != null) {
+            return;
+        }
+        int[] up = new int[numVars];
+        int[] dn = new int[numVars];
+        for (int i = 0; i < numRows; i++) {
+            boolean hasL = !Double.isInfinite(rowLhs[i]);
+            boolean hasR = !Double.isInfinite(rowRhs[i]);
+            int[] cols = rowColIdx[i];
+            double[] vals = rowVal[i];
+            for (int k = 0; k < cols.length; k++) {
+                int j = cols[k];
+                double a = vals[k];
+                if (hasR) {
+                    if (a > 0.0) up[j]++; else if (a < 0.0) dn[j]++;
+                }
+                if (hasL) {
+                    if (a > 0.0) dn[j]++; else if (a < 0.0) up[j]++;
+                }
+            }
+        }
+        this.cachedUpLocks = up;
+        this.cachedDownLocks = dn;
+    }
+
+    public int[] getUpLocks() {
+        if (cachedUpLocks == null) {
+            ensureLocksComputed();
+        }
+        return cachedUpLocks;
+    }
+
+    public int[] getDownLocks() {
+        if (cachedDownLocks == null) {
+            ensureLocksComputed();
+        }
+        return cachedDownLocks;
     }
 
     /**

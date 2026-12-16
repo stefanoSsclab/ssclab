@@ -52,8 +52,8 @@ public final class BranchingStrategy {
             return new BranchDecision(Action.PRUNE_NODE, -1, 0, 0, 0, 0, 0, false, null, null);
         }
 
-        public static BranchDecision resolveTightened() {
-            return new BranchDecision(Action.RESOLVE_TIGHTENED, -1, 0, 0, 0, 0, 0, false, null, null);
+        public static BranchDecision resolveTightened(int varIdx, double newLb, double newUb) {
+            return new BranchDecision(Action.RESOLVE_TIGHTENED, varIdx, 0, newLb, newUb, 0, 0, false, null, null);
         }
 
         public static BranchDecision branchInt(int varIdx, double val, double downUb, double upLb,
@@ -196,11 +196,11 @@ public final class BranchingStrategy {
                 }
                 if (downFathomed && cl > nodeLb[j] + 1e-9) {
                     nodeLb[j] = cl;
-                    return BranchDecision.resolveTightened();
+                    return BranchDecision.resolveTightened(j, cl, nodeUb[j]);
                 }
                 if (upFathomed && fl < nodeUb[j] - 1e-9) {
                     nodeUb[j] = fl;
-                    return BranchDecision.resolveTightened();
+                    return BranchDecision.resolveTightened(j, nodeLb[j], fl);
                 }
 
                 double degDown = (downRes.status == DualSimplexSolver.LpStatus.OPTIMAL)

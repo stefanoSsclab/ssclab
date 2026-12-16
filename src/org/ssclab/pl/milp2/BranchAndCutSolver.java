@@ -1,5 +1,6 @@
 package org.ssclab.pl.milp2;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -48,7 +49,7 @@ public final class BranchAndCutSolver {
     private boolean pureIntegerObjective;
 
     private double[] relaxedValues;
-    private double[] incumbentValues;
+    private volatile double[] incumbentValues;
     private double incumbentInternalObj = Double.POSITIVE_INFINITY;
     private volatile double globalCutoff = Double.POSITIVE_INFINITY;
     private final AtomicBoolean hitMaxSimplex = new AtomicBoolean(false);
@@ -315,6 +316,7 @@ public final class BranchAndCutSolver {
 
         // 5. Build treeModel incorporating globally valid root cuts
         this.treeModel = buildTreeModelWithRootCuts(pModel, rootCuts);
+        this.treeModel.ensureLocksComputed();
         this.pseudoCosts = new PseudoCostTable(treeModel.numVars);
 
         // Create initial branch children from root LP solution
@@ -351,10 +353,11 @@ public final class BranchAndCutSolver {
         }
 
         if (rootDec.action == BranchingStrategy.Action.RESOLVE_TIGHTENED) {
-            SearchNode tightenedRoot = new SearchNode(rootLb, rootUb, rootSnap, pRoot.objVal, pRoot.objVal, 0, -1, false, 0.0);
+            SearchNode.BoundDelta rootTight = new SearchNode.BoundDelta(null, rootDec.varIdx, rootDec.downBound, rootDec.upBound);
+            SearchNode tightenedRoot = new SearchNode(rootTight, rootSnap, pRoot.objVal, pRoot.objVal, 0, -1, false, 0.0);
             queue.push(tightenedRoot);
         } else {
-            pushDecisionChildren(rootDec, rootLb, rootUb, rootSnap, pRoot.objVal, 0);
+            pushDecisionChildren(rootDec, null, rootLb, rootUb, rootSnap, pRoot.objVal, 0);
         }
 
         // 6. Execute Branch-and-Cut search (single-threaded or parallel worker pool)
@@ -437,6 +440,11 @@ public final class BranchAndCutSolver {
                 ? new CutManager(treeModel, config, conflictGraph, vubMap, stats)
                 : null;
         int baseTreeRows = solver.getBaseNumRows();
+        int n = treeModel.numVars;
+        double[] workLb = new double[n];
+        double[] workUb = new double[n];
+        ArrayDeque<SearchNode> localDfsStack = new ArrayDeque<>();
+        long localNodeCount = 0L;
 
         while (!queue.isStopRequested()) {
             SearchNode current = queue.popOrWait();
@@ -444,11 +452,16 @@ public final class BranchAndCutSolver {
                 break;
             }
             try {
-                // Local plunging loop to preserve hot LU factorization
+                // Local plunging & memory-saving DFS loop (preserves hot LU and bounds heap memory)
                 int plungeDepth = 0;
                 boolean hotLuAvailable = false;
 
-                while (current != null && !queue.isStopRequested()) {
+                while ((current != null || !localDfsStack.isEmpty()) && !queue.isStopRequested()) {
+                    if (current == null) {
+                        current = localDfsStack.pop();
+                        plungeDepth = 0;
+                        hotLuAvailable = false;
+                    }
                     if (stats.lpSolves.get() >= config.maxSimplexes) {
                         hitMaxSimplex.set(true);
                         queue.requestStop();
@@ -456,7 +469,8 @@ public final class BranchAndCutSolver {
                     }
                     if (current.parentBound >= globalCutoff - 1e-9) {
                         stats.nodesPrunedByBound.incrementAndGet();
-                        break;
+                        current = null;
+                        continue;
                     }
 
                     // Truncate any tree-local cuts before solving next node
@@ -465,40 +479,46 @@ public final class BranchAndCutSolver {
                         hotLuAvailable = false;
                     }
 
+                    // Materialize node bounds from compact delta chain into reusable worker buffers
+                    current.materializeBounds(treeModel.lb, treeModel.ub, workLb, workUb);
+
                     long tLp = System.nanoTime();
                     DualSimplexSolver.LpResult res = solver.warmStartSolve(
-                            current.basis, current.lb, current.ub, config.maxLpIterations, hotLuAvailable);
+                            current.basis, workLb, workUb, config.maxLpIterations, hotLuAvailable);
                     stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
                     stats.lpSolves.incrementAndGet();
                     stats.simplexIterations.addAndGet(res.iterations);
                     stats.nodesExplored.incrementAndGet();
+                    localNodeCount++;
 
                     // Retry once from a clean all-logical basis if warm-start encountered numerical trouble
                     if (res.status != DualSimplexSolver.LpStatus.OPTIMAL
                             && res.status != DualSimplexSolver.LpStatus.INFEASIBLE
                             && (current.basis != null || hotLuAvailable)) {
                         tLp = System.nanoTime();
-                        res = solver.warmStartSolve(null, current.lb, current.ub, config.maxLpIterations, false);
+                        res = solver.warmStartSolve(null, workLb, workUb, config.maxLpIterations, false);
                         stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
                         stats.lpSolves.incrementAndGet();
                         stats.simplexIterations.addAndGet(res.iterations);
                         hotLuAvailable = false;
                     }
 
-                    // If still non-optimal (e.g. dual numerical error or spurious unboundedness), test pure primal feasibility (c = 0)
+                    // If still non-optimal (e.g. dual numerical error or spurious unboundedness), recover via LpSolver
                     if (res.status != DualSimplexSolver.LpStatus.OPTIMAL
                             && res.status != DualSimplexSolver.LpStatus.INFEASIBLE) {
-                        res = recoverWithFeasibilityCheck(solver, current);
+                        res = solveModelLpFallback(treeModel, workLb, workUb, current.parentBound);
                         hotLuAvailable = false;
                     }
 
                     if (res.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
                         stats.nodesPrunedByInfeasibility.incrementAndGet();
-                        break;
+                        current = null;
+                        continue;
                     }
                     if (res.status != DualSimplexSolver.LpStatus.OPTIMAL) {
                         recordUnresolvedNode(current.parentBound);
-                        break;
+                        current = null;
+                        continue;
                     }
 
                     // Record pseudo-cost observation from parent->child
@@ -509,12 +529,13 @@ public final class BranchAndCutSolver {
 
                     if (res.objVal >= globalCutoff - 1e-9) {
                         stats.nodesPrunedByBound.incrementAndGet();
-                        break;
+                        current = null;
+                        continue;
                     }
 
                     // Optional shallow-depth tree cuts
                     if (cutMgr != null && res.basis != null && current.depth <= config.maxCutDepthTree && config.maxCutRoundsTree > 0) {
-                        List<Cut> nodeCuts = cutMgr.separate(solver, res.primalValues, current.lb, current.ub, false);
+                        List<Cut> nodeCuts = cutMgr.separate(solver, res.primalValues, workLb, workUb, false);
                         if (!nodeCuts.isEmpty()) {
                             tLp = System.nanoTime();
                             DualSimplexSolver.LpResult cutRes = solver.addCutsAndReoptimize(nodeCuts, config.maxLpIterations);
@@ -524,32 +545,44 @@ public final class BranchAndCutSolver {
 
                             if (cutRes.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
                                 stats.nodesPrunedByInfeasibility.incrementAndGet();
-                                break;
+                                current = null;
+                                continue;
                             }
                             if (cutRes.status == DualSimplexSolver.LpStatus.OPTIMAL) {
                                 res = cutRes;
                                 if (res.objVal >= globalCutoff - 1e-9) {
                                     stats.nodesPrunedByBound.incrementAndGet();
-                                    break;
+                                    current = null;
+                                    continue;
                                 }
                             }
                         }
                     }
 
-                    // Check feasibility in original model BEFORE snapping
-                    double[] origCand = postMap.unmapSolution(res.primalValues);
-                    if (originalModel.verifyFeasibility(origCand, config) && tryUpdateIncumbent(origCand, false)) {
-                        break;
+                    // Fast discrete feasibility check BEFORE unmapping & scanning all original rows
+                    double[] origCand = null;
+                    if (!treeModel.sosConstraints.isEmpty() || treeModel.isDiscreteFeasible(res.primalValues, config)) {
+                        origCand = postMap.unmapSolution(res.primalValues);
+                        if (originalModel.verifyFeasibility(origCand, config) && tryUpdateIncumbent(origCand, false)) {
+                            current = null;
+                            continue;
+                        }
                     }
 
-                    // Light rounding heuristic at node
-                    if (config.enableHeuristics) {
+                    // Throttled rounding heuristic at node (avoids scanning full matrix on 100% of deep nodes)
+                    boolean hasInc = (incumbentValues != null);
+                    boolean runRounding = config.enableHeuristics && (
+                            (!hasInc && (current.depth <= 12 || (localNodeCount & 3L) == 0L))
+                            || (hasInc && (current.depth <= 6 || (localNodeCount & 7L) == 0L))
+                    );
+                    if (runRounding) {
                         double[] rCand = PrimalHeuristics.tryRounding(
-                                treeModel, originalModel, postMap, res.primalValues, current.lb, current.ub, config);
+                                treeModel, originalModel, postMap, res.primalValues, workLb, workUb, config);
                         if (rCand != null) {
                             tryUpdateIncumbent(rCand, true);
                             if (res.objVal >= globalCutoff - 1e-9 || queue.isStopRequested()) {
-                                break;
+                                current = null;
+                                continue;
                             }
                         }
                     }
@@ -557,55 +590,85 @@ public final class BranchAndCutSolver {
                     // Branching decision
                     BranchingStrategy.BranchDecision dec = BranchingStrategy.selectBranch(
                             treeModel, (res.basis != null ? solver : null), pseudoCosts,
-                            res.primalValues, current.lb, current.ub, res.objVal,
+                            res.primalValues, workLb, workUb, res.objVal,
                             globalCutoff, current.depth, config, stats);
 
                     if (dec == null) {
                         // All integer/SOS/semicont conditions satisfied in treeModel; verify/polish in originalModel
+                        if (origCand == null) {
+                            origCand = postMap.unmapSolution(res.primalValues);
+                        }
                         if (!(originalModel.verifyFeasibility(origCand, config) && tryUpdateIncumbent(origCand, false))) {
                             tryPolishAndUpdateIncumbent(origCand);
                         }
-                        break;
+                        current = null;
+                        continue;
                     }
                     if (dec.action == BranchingStrategy.Action.PRUNE_NODE) {
                         stats.nodesPrunedByBound.incrementAndGet();
-                        break;
+                        current = null;
+                        continue;
                     }
                     if (dec.action == BranchingStrategy.Action.RESOLVE_TIGHTENED) {
-                        current = new SearchNode(current.lb, current.ub, res.basis, res.objVal, res.objVal,
+                        SearchNode.BoundDelta tightDelta = new SearchNode.BoundDelta(
+                                current.bounds, dec.varIdx, dec.downBound, dec.upBound);
+                        current = new SearchNode(tightDelta, res.basis, res.objVal, res.objVal,
                                 current.depth, -1, false, 0.0);
-                        hotLuAvailable = true;
+                        hotLuAvailable = (res.basis != null);
                         continue;
                     }
 
-                    // Build two children; plunge preferred child if within maxPlungeDepth, push sibling to queue
-                    SearchNode[] children = buildChildren(dec, current.lb, current.ub, res.basis, res.objVal, current.depth);
+                    // Build two children; in memory-saving mode switch to thread-local DFS to cap open nodes
+                    boolean memSave = queue.isMemorySavingMode();
+                    // Always preserve BasisSnapshot for warm-start unless JVM heap is actually under pressure
+                    BasisSnapshot queuedSnap = queue.shouldDropBasis() ? null : res.basis;
+                    SearchNode[] children = buildChildren(
+                            dec, current.bounds, workLb, workUb,
+                            res.basis, queuedSnap, res.objVal, current.depth);
                     SearchNode primaryChild = children[0];
                     SearchNode secondaryChild = children[1];
 
-                    if (secondaryChild != null) {
-                        queue.push(secondaryChild);
-                    }
-                    if (primaryChild != null && plungeDepth < config.maxPlungeDepth) {
-                        current = primaryChild;
-                        plungeDepth++;
-                        hotLuAvailable = (res.basis != null && solver.getNumRows() == baseTreeRows);
-                    } else {
-                        if (primaryChild != null) {
-                            queue.push(primaryChild);
+                    if (memSave) {
+                        if (secondaryChild != null) {
+                            localDfsStack.push(secondaryChild);
                         }
-                        current = null;
+                        if (primaryChild != null) {
+                            current = primaryChild;
+                            plungeDepth++;
+                            hotLuAvailable = (res.basis != null && solver.getNumRows() == baseTreeRows);
+                        } else {
+                            current = null;
+                        }
+                    } else {
+                        if (secondaryChild != null) {
+                            queue.push(secondaryChild);
+                        }
+                        if (!localDfsStack.isEmpty() && queue.getLiveNodes() < 4096) {
+                            queue.push(localDfsStack.pollLast());
+                        }
+                        if (primaryChild != null && plungeDepth < config.maxPlungeDepth) {
+                            current = primaryChild;
+                            plungeDepth++;
+                            hotLuAvailable = (res.basis != null && solver.getNumRows() == baseTreeRows);
+                        } else {
+                            if (primaryChild != null) {
+                                queue.push(primaryChild);
+                            }
+                            current = null;
+                        }
                     }
                 }
             } finally {
+                localDfsStack.clear();
                 queue.markWorkerFinished();
             }
         }
     }
 
     private void pushDecisionChildren(BranchingStrategy.BranchDecision dec,
+            SearchNode.BoundDelta parentDelta,
             double[] lb, double[] ub, BasisSnapshot snap, double parentObj, int depth) {
-        SearchNode[] children = buildChildren(dec, lb, ub, snap, parentObj, depth);
+        SearchNode[] children = buildChildren(dec, parentDelta, lb, ub, snap, snap, parentObj, depth);
         if (children[0] != null) queue.push(children[0]);
         if (children[1] != null) queue.push(children[1]);
     }
@@ -614,8 +677,10 @@ public final class BranchAndCutSolver {
      * Returns [preferredPlungeChild, secondaryQueueChild].
      */
     private SearchNode[] buildChildren(BranchingStrategy.BranchDecision dec,
-            double[] lb, double[] ub, BasisSnapshot snap, double parentObj, int depth) {
-        int n = treeModel.numVars;
+            SearchNode.BoundDelta parentDelta,
+            double[] lb, double[] ub,
+            BasisSnapshot primarySnap, BasisSnapshot secondarySnap,
+            double parentObj, int depth) {
         SearchNode c1 = null;
         SearchNode c2 = null;
 
@@ -624,18 +689,16 @@ public final class BranchAndCutSolver {
             double v = dec.varVal;
             double fDown = v - dec.downBound;
             double fUp = dec.upBound - v;
+            BasisSnapshot snapDown = dec.preferUpFirst ? secondarySnap : primarySnap;
+            BasisSnapshot snapUp = dec.preferUpFirst ? primarySnap : secondarySnap;
 
             if (lb[j] <= dec.downBound + config.primalTol) {
-                double[] dLb = Arrays.copyOf(lb, n);
-                double[] dUb = Arrays.copyOf(ub, n);
-                dUb[j] = dec.downBound;
-                c1 = new SearchNode(dLb, dUb, snap, parentObj, dec.downEstimate, depth + 1, j, false, fDown);
+                SearchNode.BoundDelta dDelta = new SearchNode.BoundDelta(parentDelta, j, lb[j], dec.downBound);
+                c1 = new SearchNode(dDelta, snapDown, parentObj, dec.downEstimate, depth + 1, j, false, fDown);
             }
             if (ub[j] >= dec.upBound - config.primalTol) {
-                double[] uLb = Arrays.copyOf(lb, n);
-                double[] uUb = Arrays.copyOf(ub, n);
-                uLb[j] = dec.upBound;
-                c2 = new SearchNode(uLb, uUb, snap, parentObj, dec.upEstimate, depth + 1, j, true, fUp);
+                SearchNode.BoundDelta uDelta = new SearchNode.BoundDelta(parentDelta, j, dec.upBound, ub[j]);
+                c2 = new SearchNode(uDelta, snapUp, parentObj, dec.upEstimate, depth + 1, j, true, fUp);
             }
             if (dec.preferUpFirst) {
                 return new SearchNode[] { c2, c1 };
@@ -646,52 +709,47 @@ public final class BranchAndCutSolver {
         if (dec.action == BranchingStrategy.Action.BRANCH_SEMICONT) {
             int j = dec.varIdx;
             if (lb[j] <= 0.0 + config.primalTol && ub[j] >= 0.0 - config.primalTol) {
-                double[] zLb = Arrays.copyOf(lb, n);
-                double[] zUb = Arrays.copyOf(ub, n);
-                zLb[j] = 0.0;
-                zUb[j] = 0.0;
-                c1 = new SearchNode(zLb, zUb, snap, parentObj, parentObj, depth + 1, -1, false, 0.0);
+                SearchNode.BoundDelta zDelta = new SearchNode.BoundDelta(
+                        parentDelta, j, Math.max(lb[j], 0.0), Math.min(ub[j], 0.0));
+                c1 = new SearchNode(zDelta, primarySnap, parentObj, parentObj, depth + 1, -1, false, 0.0);
             }
             if (ub[j] >= dec.upBound - config.primalTol) {
-                double[] iLb = Arrays.copyOf(lb, n);
-                double[] iUb = Arrays.copyOf(ub, n);
-                iLb[j] = Math.max(iLb[j], dec.upBound);
-                c2 = new SearchNode(iLb, iUb, snap, parentObj, parentObj, depth + 1, -1, false, 0.0);
+                SearchNode.BoundDelta iDelta = new SearchNode.BoundDelta(
+                        parentDelta, j, Math.max(lb[j], dec.upBound), ub[j]);
+                c2 = new SearchNode(iDelta, secondarySnap, parentObj, parentObj, depth + 1, -1, false, 0.0);
             }
             return new SearchNode[] { c1, c2 };
         }
 
         if (dec.action == BranchingStrategy.Action.BRANCH_SOS) {
             if (dec.sosLeftFixZero != null) {
-                double[] lLb = Arrays.copyOf(lb, n);
-                double[] lUb = Arrays.copyOf(ub, n);
+                SearchNode.BoundDelta lDelta = parentDelta;
                 boolean ok = true;
                 for (int idx : dec.sosLeftFixZero) {
-                    if (lLb[idx] > config.primalTol || lUb[idx] < -config.primalTol) {
+                    if (lb[idx] > config.primalTol || ub[idx] < -config.primalTol) {
                         ok = false;
                         break;
                     }
-                    lLb[idx] = 0.0;
-                    lUb[idx] = 0.0;
+                    lDelta = new SearchNode.BoundDelta(
+                            lDelta, idx, Math.max(lb[idx], 0.0), Math.min(ub[idx], 0.0));
                 }
                 if (ok) {
-                    c1 = new SearchNode(lLb, lUb, snap, parentObj, parentObj, depth + 1, -1, false, 0.0);
+                    c1 = new SearchNode(lDelta, primarySnap, parentObj, parentObj, depth + 1, -1, false, 0.0);
                 }
             }
             if (dec.sosRightFixZero != null) {
-                double[] rLb = Arrays.copyOf(lb, n);
-                double[] rUb = Arrays.copyOf(ub, n);
+                SearchNode.BoundDelta rDelta = parentDelta;
                 boolean ok = true;
                 for (int idx : dec.sosRightFixZero) {
-                    if (rLb[idx] > config.primalTol || rUb[idx] < -config.primalTol) {
+                    if (lb[idx] > config.primalTol || ub[idx] < -config.primalTol) {
                         ok = false;
                         break;
                     }
-                    rLb[idx] = 0.0;
-                    rUb[idx] = 0.0;
+                    rDelta = new SearchNode.BoundDelta(
+                            rDelta, idx, Math.max(lb[idx], 0.0), Math.min(ub[idx], 0.0));
                 }
                 if (ok) {
-                    c2 = new SearchNode(rLb, rUb, snap, parentObj, parentObj, depth + 1, -1, false, 0.0);
+                    c2 = new SearchNode(rDelta, secondarySnap, parentObj, parentObj, depth + 1, -1, false, 0.0);
                 }
             }
             return new SearchNode[] { c1, c2 };
@@ -704,10 +762,6 @@ public final class BranchAndCutSolver {
      * Resolves ambiguous non-optimal LP outcomes (NUMERICAL_ERROR / UNBOUNDED) at a B&C node
      * by checking pure primal feasibility with zero objective on the node's bounds.
      */
-    private DualSimplexSolver.LpResult recoverWithFeasibilityCheck(DualSimplexSolver solver, SearchNode node) {
-        return solveModelLpFallback(treeModel, node.lb, node.ub, node.parentBound);
-    }
-
     private DualSimplexSolver.LpResult solveModelLpFallback(
             MipModel baseModel, double[] lb, double[] ub, double parentBound) {
         int n = baseModel.numVars;

@@ -52,25 +52,9 @@ public final class PrimalHeuristics {
             return orig1;
         }
 
-        // Strategy 2: lock-guided rounding
-        int[] upLocks = new int[n];
-        int[] downLocks = new int[n];
-        for (int i = 0; i < presolved.numRows; i++) {
-            boolean hasL = !Double.isInfinite(presolved.rowLhs[i]);
-            boolean hasR = !Double.isInfinite(presolved.rowRhs[i]);
-            int[] cols = presolved.rowColIdx[i];
-            double[] vals = presolved.rowVal[i];
-            for (int k = 0; k < cols.length; k++) {
-                int j = cols[k];
-                double a = vals[k];
-                if (hasR) {
-                    if (a > 0) upLocks[j]++; else if (a < 0) downLocks[j]++;
-                }
-                if (hasL) {
-                    if (a > 0) downLocks[j]++; else if (a < 0) upLocks[j]++;
-                }
-            }
-        }
+        // Strategy 2: lock-guided rounding using precomputed cached variable locks
+        int[] upLocks = presolved.getUpLocks();
+        int[] downLocks = presolved.getDownLocks();
 
         double[] cand2 = Arrays.copyOf(xLp, n);
         for (int j = 0; j < n; j++) {

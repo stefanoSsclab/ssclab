@@ -38,7 +38,7 @@ public final class SolverConfig {
     public int strongBranchCandidatesRoot = 8;
     public int strongBranchCandidatesTree = 4;
     public int strongBranchIterLimit = 50;
-    public int maxPlungeDepth = 12;
+    public int maxPlungeDepth = 24;
 
     public SolverConfig(Epsilons epsilons, int numThreads, int maxSimplexes, int maxLpIterations, boolean justTakeFeasible) {
         double eps = (epsilons != null && epsilons.epsilon != null) ? epsilons.epsilon.getValue() : 1e-10;
