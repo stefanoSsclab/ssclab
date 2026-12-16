@@ -62,6 +62,7 @@ public final class MipModel {
 
     private int[] cachedUpLocks;
     private int[] cachedDownLocks;
+    private int[][] cachedColRows;
 
     public MipModel(
             int numVars,
@@ -146,22 +147,80 @@ public final class MipModel {
     }
 
     /**
-     * Checks if all nonzero objective coefficients belong to integer/binary variables
-     * and all nonzero coefficients and offset are exact integers.
+     * Checks if the objective value is guaranteed to be an exact integer for every
+     * integer-feasible solution: either all nonzero objective variables are directly
+     * integer/binary with integer coefficients, or continuous objective variables are
+     * provably implied-integer via all-integer equality constraints with unit coefficient.
      */
     public boolean hasPureIntegerObjective() {
         if (Math.abs(objOffset - Math.rint(objOffset)) > 1e-12) {
             return false;
         }
+        boolean hasContInObj = false;
         for (int j = 0; j < numVars; j++) {
             double cj = obj[j];
             if (Math.abs(cj) > 1e-12) {
-                if (varType[j] == VAR_CONTINUOUS) {
-                    return false;
-                }
                 if (Math.abs(cj - Math.rint(cj)) > 1e-12) {
                     return false;
                 }
+                if (varType[j] == VAR_CONTINUOUS) {
+                    hasContInObj = true;
+                }
+            }
+        }
+        if (!hasContInObj) {
+            return true;
+        }
+        // Detect implied-integer continuous variables from equality rows:
+        // (+/-1)*s + sum(int_coeff * int_var) = int_rhs => s must be integer.
+        boolean[] impliedInt = new boolean[numVars];
+        for (int j = 0; j < numVars; j++) {
+            impliedInt[j] = (varType[j] != VAR_CONTINUOUS) && !isSemicont[j];
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            boolean changed = false;
+            for (int i = 0; i < numRows; i++) {
+                double lhs = rowLhs[i];
+                double rhs = rowRhs[i];
+                if (Double.isInfinite(lhs) || Double.isInfinite(rhs) || Math.abs(rhs - lhs) > 1e-12) {
+                    continue;
+                }
+                if (Math.abs(rhs - Math.rint(rhs)) > 1e-12) {
+                    continue;
+                }
+                int[] cols = rowColIdx[i];
+                double[] vals = rowVal[i];
+                int singleCont = -1;
+                double singleContCoeff = 0.0;
+                boolean valid = true;
+                for (int k = 0; k < cols.length; k++) {
+                    int col = cols[k];
+                    double v = vals[k];
+                    if (Math.abs(v - Math.rint(v)) > 1e-12) {
+                        valid = false;
+                        break;
+                    }
+                    if (!impliedInt[col]) {
+                        if (singleCont >= 0 || isSemicont[col]) {
+                            valid = false;
+                            break;
+                        }
+                        singleCont = col;
+                        singleContCoeff = v;
+                    }
+                }
+                if (valid && singleCont >= 0 && Math.abs(Math.abs(singleContCoeff) - 1.0) <= 1e-12) {
+                    impliedInt[singleCont] = true;
+                    changed = true;
+                }
+            }
+            if (!changed) {
+                break;
+            }
+        }
+        for (int j = 0; j < numVars; j++) {
+            if (Math.abs(obj[j]) > 1e-12 && !impliedInt[j]) {
+                return false;
             }
         }
         return true;
@@ -256,6 +315,44 @@ public final class MipModel {
             ensureLocksComputed();
         }
         return cachedDownLocks;
+    }
+
+    /**
+     * Precomputes sparse column -> incident rows index (limited to rows with <= maxRowLen nonzeros)
+     * for fast O(deg) local bound propagation at Branch-and-Cut nodes.
+     */
+    public synchronized int[][] getColRowsForPropagation(int maxRowsToIndex, int maxRowLen) {
+        if (cachedColRows != null) {
+            return cachedColRows;
+        }
+        int mLimit = Math.min(numRows, maxRowsToIndex);
+        int[] counts = new int[numVars];
+        for (int i = 0; i < mLimit; i++) {
+            int[] cols = rowColIdx[i];
+            if (cols.length < 2 || cols.length > maxRowLen) {
+                continue;
+            }
+            for (int k = 0; k < cols.length; k++) {
+                counts[cols[k]]++;
+            }
+        }
+        int[][] cr = new int[numVars][];
+        for (int j = 0; j < numVars; j++) {
+            cr[j] = (counts[j] > 0) ? new int[counts[j]] : new int[0];
+            counts[j] = 0;
+        }
+        for (int i = 0; i < mLimit; i++) {
+            int[] cols = rowColIdx[i];
+            if (cols.length < 2 || cols.length > maxRowLen) {
+                continue;
+            }
+            for (int k = 0; k < cols.length; k++) {
+                int j = cols[k];
+                cr[j][counts[j]++] = i;
+            }
+        }
+        this.cachedColRows = cr;
+        return cr;
     }
 
     /**

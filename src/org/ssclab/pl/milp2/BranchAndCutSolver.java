@@ -41,6 +41,7 @@ public final class BranchAndCutSolver {
     private final SolverStats stats;
 
     private MipModel treeModel;
+    private int[][] propColRows;
     private Presolver.PostsolveMap postMap;
     private Presolver.ConflictGraph conflictGraph;
     private Map<Integer, Presolver.VubInfo> vubMap;
@@ -218,18 +219,25 @@ public final class BranchAndCutSolver {
 
         // 4. Root Cut Loop
         List<Cut> rootCuts = new ArrayList<>();
+        int maxTotalRootCuts = Math.min(120, Math.max(40, pModel.numRows / 2));
         if (config.enableCuts && pRoot.basis != null && pModel.numRows > 0 && pModel.hasIntegerOrBinaryVars()) {
             CutManager rootCutMgr = new CutManager(pModel, config, conflictGraph, vubMap, stats);
             double prevObj = pRoot.objVal;
             int stallCount = 0;
 
             for (int round = 0; round < config.maxCutRoundsRoot; round++) {
-                if (pRoot.objVal >= globalCutoff - 1e-9 || stats.lpSolves.get() >= config.maxSimplexes) {
+                if (pRoot.objVal >= globalCutoff - 1e-9
+                        || stats.lpSolves.get() >= config.maxSimplexes
+                        || rootCuts.size() >= maxTotalRootCuts) {
                     break;
                 }
                 List<Cut> newCuts = rootCutMgr.separate(rootSolver, pRoot.primalValues, rootLb, rootUb, true);
                 if (newCuts.isEmpty()) {
                     break;
+                }
+                int remainingBudget = maxTotalRootCuts - rootCuts.size();
+                if (newCuts.size() > remainingBudget) {
+                    newCuts = new ArrayList<>(newCuts.subList(0, remainingBudget));
                 }
 
                 tLp = System.nanoTime();
@@ -317,6 +325,7 @@ public final class BranchAndCutSolver {
         // 5. Build treeModel incorporating globally valid root cuts
         this.treeModel = buildTreeModelWithRootCuts(pModel, rootCuts);
         this.treeModel.ensureLocksComputed();
+        this.propColRows = this.treeModel.getColRowsForPropagation(pModel.numRows, 64);
         this.pseudoCosts = new PseudoCostTable(treeModel.numVars);
 
         // Create initial branch children from root LP solution
@@ -443,6 +452,7 @@ public final class BranchAndCutSolver {
         int n = treeModel.numVars;
         double[] workLb = new double[n];
         double[] workUb = new double[n];
+        NodePropagator propagator = new NodePropagator(treeModel, propColRows, conflictGraph);
         ArrayDeque<SearchNode> localDfsStack = new ArrayDeque<>();
         long localNodeCount = 0L;
 
@@ -481,6 +491,17 @@ public final class BranchAndCutSolver {
 
                     // Materialize node bounds from compact delta chain into reusable worker buffers
                     current.materializeBounds(treeModel.lb, treeModel.ub, workLb, workUb);
+                    SearchNode.BoundDelta currentBounds = current.bounds;
+
+                    // Fast incremental local FBBT / VUB / ConflictGraph propagation BEFORE solving LP
+                    if (currentBounds != null) {
+                        if (!propagator.propagateSingle(currentBounds.varIdx, workLb, workUb, currentBounds)) {
+                            stats.nodesPrunedByInfeasibility.incrementAndGet();
+                            current = null;
+                            continue;
+                        }
+                        currentBounds = propagator.getResultBounds();
+                    }
 
                     long tLp = System.nanoTime();
                     DualSimplexSolver.LpResult res = solver.warmStartSolve(
@@ -587,6 +608,37 @@ public final class BranchAndCutSolver {
                         }
                     }
 
+                    // Reduced-cost variable fixing (when incumbent exists and LP basis/duals are exact)
+                    if (incumbentValues != null && res.basis != null && res.reducedCosts != null) {
+                        int rcFixed = propagator.applyReducedCostFixing(
+                                res.objVal, globalCutoff, res.reducedCosts, res.basis.varStatus,
+                                workLb, workUb, currentBounds);
+                        if (rcFixed > 0) {
+                            currentBounds = propagator.getResultBounds();
+                            if (!propagator.propagate(propagator.getSeedBuffer(), rcFixed, workLb, workUb, currentBounds)) {
+                                stats.nodesPrunedByInfeasibility.incrementAndGet();
+                                current = null;
+                                continue;
+                            }
+                            currentBounds = propagator.getResultBounds();
+                            // If propagation tightened a bound that cuts off the current LP point, re-solve LP
+                            boolean lpViolated = false;
+                            for (int j = 0; j < n; j++) {
+                                double xv = res.primalValues[j];
+                                if (xv < workLb[j] - 1e-6 || xv > workUb[j] + 1e-6) {
+                                    lpViolated = true;
+                                    break;
+                                }
+                            }
+                            if (lpViolated) {
+                                current = new SearchNode(currentBounds, res.basis, res.objVal, res.objVal,
+                                        current.depth, -1, false, 0.0);
+                                hotLuAvailable = (res.basis != null && solver.getNumRows() == baseTreeRows);
+                                continue;
+                            }
+                        }
+                    }
+
                     // Branching decision
                     BranchingStrategy.BranchDecision dec = BranchingStrategy.selectBranch(
                             treeModel, (res.basis != null ? solver : null), pseudoCosts,
@@ -611,7 +663,7 @@ public final class BranchAndCutSolver {
                     }
                     if (dec.action == BranchingStrategy.Action.RESOLVE_TIGHTENED) {
                         SearchNode.BoundDelta tightDelta = new SearchNode.BoundDelta(
-                                current.bounds, dec.varIdx, dec.downBound, dec.upBound);
+                                currentBounds, dec.varIdx, dec.downBound, dec.upBound);
                         current = new SearchNode(tightDelta, res.basis, res.objVal, res.objVal,
                                 current.depth, -1, false, 0.0);
                         hotLuAvailable = (res.basis != null);
@@ -623,7 +675,7 @@ public final class BranchAndCutSolver {
                     // Always preserve BasisSnapshot for warm-start unless JVM heap is actually under pressure
                     BasisSnapshot queuedSnap = queue.shouldDropBasis() ? null : res.basis;
                     SearchNode[] children = buildChildren(
-                            dec, current.bounds, workLb, workUb,
+                            dec, currentBounds, workLb, workUb,
                             res.basis, queuedSnap, res.objVal, current.depth);
                     SearchNode primaryChild = children[0];
                     SearchNode secondaryChild = children[1];

@@ -27,9 +27,9 @@ public final class SolverConfig {
 
     public int maxCutRoundsRoot = 12;
     public int maxCutRoundsTree = 1;
-    public int maxCutDepthTree = 5;
-    public int maxCutsPerRoundRoot = 40;
-    public int maxCutsPerRoundTree = 15;
+    public int maxCutDepthTree = 4;
+    public int maxCutsPerRoundRoot = 30;
+    public int maxCutsPerRoundTree = 8;
     public double minCutEfficacyRoot = 1e-4;
     public double minCutEfficacyTree = 1e-3;
     public double maxCutParallelism = 0.90;

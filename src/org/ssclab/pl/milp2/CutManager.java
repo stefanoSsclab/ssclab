@@ -856,13 +856,18 @@ public final class CutManager {
             return Collections.emptyList();
         }
         int maxAllowedDensity = Math.max(50, (int) (0.35 * model.numVars));
+        int maxGmiNnz = Math.min(80, Math.max(30, (int) (0.25 * model.numVars)));
         List<Cut> filtered = new ArrayList<>();
         for (int i = 0; i < candidates.size(); i++) {
             Cut c = candidates.get(i);
             if (c.efficacy < minEfficacy) {
                 continue;
             }
-            if (c.cols.length > maxAllowedDensity && c.efficacy < 0.05) {
+            if (c.type == Cut.CutType.GMI) {
+                if (c.cols.length > 120 || (c.cols.length > maxGmiNnz && c.efficacy < 0.25)) {
+                    continue;
+                }
+            } else if (c.cols.length > maxAllowedDensity && c.efficacy < 0.05) {
                 continue;
             }
             filtered.add(c);
