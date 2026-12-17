@@ -73,6 +73,27 @@ public final class BranchingStrategy {
     private BranchingStrategy() {
     }
 
+    /**
+     * Per-worker reusable primitive scratch buffers to eliminate per-node Integer boxing,
+     * ArrayList allocations, and repeated PseudoCostTable lock acquisitions.
+     */
+    public static final class Scratch {
+        final int[] fracVars;
+        final double[] scores;
+        final double[] downDeg;
+        final double[] upDeg;
+        final boolean[] reliable;
+
+        public Scratch(int numVars) {
+            int cap = Math.max(1, numVars);
+            this.fracVars = new int[cap];
+            this.scores = new double[cap];
+            this.downDeg = new double[cap];
+            this.upDeg = new double[cap];
+            this.reliable = new boolean[cap];
+        }
+    }
+
     public static BranchDecision selectBranch(
             MipModel model,
             DualSimplexSolver solver,
@@ -85,6 +106,22 @@ public final class BranchingStrategy {
             int depth,
             SolverConfig config,
             SolverStats stats) {
+        return selectBranch(model, solver, pseudoCosts, xLp, nodeLb, nodeUb, nodeObj, globalCutoff, depth, config, stats, null);
+    }
+
+    public static BranchDecision selectBranch(
+            MipModel model,
+            DualSimplexSolver solver,
+            PseudoCostTable pseudoCosts,
+            double[] xLp,
+            double[] nodeLb,
+            double[] nodeUb,
+            double nodeObj,
+            double globalCutoff,
+            int depth,
+            SolverConfig config,
+            SolverStats stats,
+            Scratch scratch) {
 
         // 1. Check violated SOS1/SOS2 constraints first
         for (int g = 0; g < model.sosConstraints.size(); g++) {
@@ -109,8 +146,12 @@ public final class BranchingStrategy {
             }
         }
 
-        // 3. Collect all fractional integer/binary variables
-        List<Integer> fracVars = new ArrayList<>();
+        // 3. Collect all fractional integer/binary variables into primitive array (zero boxing)
+        if (scratch == null) {
+            scratch = new Scratch(model.numVars);
+        }
+        final int[] fracVars = scratch.fracVars;
+        int fracCount = 0;
         for (int j = 0; j < model.numVars; j++) {
             if (model.varType[j] == MipModel.VAR_CONTINUOUS) {
                 continue;
@@ -121,16 +162,16 @@ public final class BranchingStrategy {
             double v = clamp(xLp[j], nodeLb[j], nodeUb[j]);
             double frac = v - Math.floor(v);
             if (frac > config.intTol && frac < 1.0 - config.intTol) {
-                fracVars.add(j);
+                fracVars[fracCount++] = j;
             }
         }
-        if (fracVars.isEmpty()) {
+        if (fracCount == 0) {
             return null; // LP solution is integer/SOS/semicont feasible!
         }
 
         // Fast path for single fractional variable
-        if (fracVars.size() == 1) {
-            int j = fracVars.get(0);
+        if (fracCount == 1) {
+            int j = fracVars[0];
             double v = clamp(xLp[j], nodeLb[j], nodeUb[j]);
             double fl = Math.floor(v);
             double cl = Math.ceil(v);
@@ -140,43 +181,62 @@ public final class BranchingStrategy {
             return BranchDecision.branchInt(j, v, fl, cl, dEst, uEst, dEst > uEst);
         }
 
-        // Precompute immutable score snapshot once per node (prevents TimSort contract violations
-        // when sibling threads update PseudoCostTable concurrently and avoids O(K log K) lock contention)
-        final double[] cachedScores = new double[model.numVars];
-        pseudoCosts.fillScores(fracVars, xLp, model.obj, cachedScores);
+        // Single-lock snapshot of scores, degradation estimates, and reliability flags for all candidates
+        final double[] cachedScores = scratch.scores;
+        final double[] downDegs = scratch.downDeg;
+        final double[] upDegs = scratch.upDeg;
+        final boolean[] reliable = scratch.reliable;
+        boolean anyUnreliable = pseudoCosts.fillCandidateSnapshot(
+                fracVars, fracCount, xLp, nodeLb, nodeUb, model.obj,
+                config.reliabilityThreshold, cachedScores, downDegs, upDegs, reliable);
 
-        // Sort fractional variables by pseudo-cost score descending (to prioritize strong candidates)
-        Collections.sort(fracVars, new Comparator<Integer>() {
-            @Override
-            public int compare(Integer a, Integer b) {
-                int cmp = Double.compare(cachedScores[b], cachedScores[a]);
-                return (cmp != 0) ? cmp : Integer.compare(a, b);
-            }
-        });
-
-        int bestVar = fracVars.get(0);
-        double bestScore = -1.0;
-        double bestDownObj = nodeObj;
-        double bestUpObj = nodeObj;
-
-        boolean useStrongBranching = config.enableStrongBranching
+        boolean useStrongBranching = anyUnreliable
+                && config.enableStrongBranching
                 && solver != null
                 && model.numVars >= 4
                 && stats.lpSolves.get() < config.maxSimplexes / 2;
+
+        // Ultra-fast O(K) path when no strong branching is needed (true on ~99% of tree nodes!)
+        if (!useStrongBranching) {
+            int bestVar = fracVars[0];
+            double bestScore = cachedScores[bestVar];
+            for (int k = 1; k < fracCount; k++) {
+                int j = fracVars[k];
+                double s = cachedScores[j];
+                if (s > bestScore) {
+                    bestScore = s;
+                    bestVar = j;
+                }
+            }
+            double v = clamp(xLp[bestVar], nodeLb[bestVar], nodeUb[bestVar]);
+            double fl = Math.floor(v);
+            double cl = Math.ceil(v);
+            double bestDownObj = nodeObj + downDegs[bestVar];
+            double bestUpObj = nodeObj + upDegs[bestVar];
+            return BranchDecision.branchInt(bestVar, v, fl, cl, bestDownObj, bestUpObj, bestDownObj > bestUpObj);
+        }
+
+        // Sort primitive fracVars[0..fracCount-1] descending by cachedScores (zero boxing)
+        sortIndicesByScoreDesc(fracVars, 0, fracCount - 1, cachedScores);
+
+        int bestVar = fracVars[0];
+        double bestScore = -1.0;
+        double bestDownObj = nodeObj;
+        double bestUpObj = nodeObj;
 
         int maxSbCands = (depth <= 4) ? config.strongBranchCandidatesRoot : config.strongBranchCandidatesTree;
         int sbEvaluated = 0;
         int nonImproving = 0;
 
-        for (int k = 0; k < fracVars.size(); k++) {
-            int j = fracVars.get(k);
+        for (int k = 0; k < fracCount; k++) {
+            int j = fracVars[k];
             double v = clamp(xLp[j], nodeLb[j], nodeUb[j]);
             double fl = Math.floor(v);
             double cl = Math.ceil(v);
             double fDown = v - fl;
             double fUp = 1.0 - fDown;
 
-            if (useStrongBranching && sbEvaluated < maxSbCands && !pseudoCosts.isReliable(j, config.reliabilityThreshold)) {
+            if (sbEvaluated < maxSbCands && !reliable[j]) {
                 sbEvaluated++;
                 stats.strongBranchCalls.incrementAndGet();
 
@@ -205,10 +265,10 @@ public final class BranchingStrategy {
 
                 double degDown = (downRes.status == DualSimplexSolver.LpStatus.OPTIMAL)
                         ? Math.max(0.0, downRes.objVal - nodeObj)
-                        : pseudoCosts.estimateDegradation(j, false, fDown);
+                        : downDegs[j];
                 double degUp = (upRes.status == DualSimplexSolver.LpStatus.OPTIMAL)
                         ? Math.max(0.0, upRes.objVal - nodeObj)
-                        : pseudoCosts.estimateDegradation(j, true, fUp);
+                        : upDegs[j];
 
                 if (downRes.status == DualSimplexSolver.LpStatus.OPTIMAL) {
                     pseudoCosts.record(j, false, fDown, degDown);
@@ -231,12 +291,12 @@ public final class BranchingStrategy {
                     }
                 }
             } else {
-                double score = pseudoCosts.score(j, fDown, Math.abs(model.obj[j]));
+                double score = cachedScores[j];
                 if (score > bestScore) {
                     bestScore = score;
                     bestVar = j;
-                    bestDownObj = nodeObj + pseudoCosts.estimateDegradation(j, false, fDown);
-                    bestUpObj = nodeObj + pseudoCosts.estimateDegradation(j, true, fUp);
+                    bestDownObj = nodeObj + downDegs[j];
+                    bestUpObj = nodeObj + upDegs[j];
                 }
             }
         }
@@ -246,6 +306,44 @@ public final class BranchingStrategy {
         double cl = Math.ceil(v);
         boolean preferUp = bestDownObj > bestUpObj;
         return BranchDecision.branchInt(bestVar, v, fl, cl, bestDownObj, bestUpObj, preferUp);
+    }
+
+    private static void sortIndicesByScoreDesc(int[] arr, int lo, int hi, double[] scores) {
+        if (hi - lo <= 16) {
+            for (int i = lo + 1; i <= hi; i++) {
+                int key = arr[i];
+                double keyScore = scores[key];
+                int j = i - 1;
+                while (j >= lo && (scores[arr[j]] < keyScore || (scores[arr[j]] == keyScore && arr[j] > key))) {
+                    arr[j + 1] = arr[j];
+                    j--;
+                }
+                arr[j + 1] = key;
+            }
+            return;
+        }
+        int mid = (lo + hi) >>> 1;
+        int pivot = arr[mid];
+        double pivotScore = scores[pivot];
+        int i = lo;
+        int j = hi;
+        while (i <= j) {
+            while (scores[arr[i]] > pivotScore || (scores[arr[i]] == pivotScore && arr[i] < pivot)) {
+                i++;
+            }
+            while (scores[arr[j]] < pivotScore || (scores[arr[j]] == pivotScore && arr[j] > pivot)) {
+                j--;
+            }
+            if (i <= j) {
+                int tmp = arr[i];
+                arr[i] = arr[j];
+                arr[j] = tmp;
+                i++;
+                j--;
+            }
+        }
+        if (lo < j) sortIndicesByScoreDesc(arr, lo, j, scores);
+        if (i < hi) sortIndicesByScoreDesc(arr, i, hi, scores);
     }
 
     private static double clamp(double val, double lo, double hi) {

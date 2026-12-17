@@ -78,7 +78,7 @@ public final class CutManager {
         int maxCuts = isRoot ? config.maxCutsPerRoundRoot : config.maxCutsPerRoundTree;
 
         generateGmiCuts(solver, xLp, nodeLb, nodeUb, minEfficacy, candidates);
-        generateMirCuts(xLp, nodeLb, nodeUb, minEfficacy, candidates);
+        generateMirCuts(xLp, nodeLb, nodeUb, minEfficacy, isRoot, candidates);
         generateCoverCuts(xLp, nodeLb, nodeUb, minEfficacy, candidates);
         if (conflictGraph != null && !conflictGraph.isEmpty()) {
             generateCliqueCuts(xLp, nodeLb, nodeUb, minEfficacy, candidates);
@@ -244,8 +244,8 @@ public final class CutManager {
         }
     }
 
-    private void generateMirCuts(double[] xLp, double[] nodeLb, double[] nodeUb, double minEfficacy, List<Cut> out) {
-        int n = model.numVars;
+    private void generateMirCuts(double[] xLp, double[] nodeLb, double[] nodeUb, double minEfficacy,
+            boolean isRoot, List<Cut> out) {
         for (int i = 0; i < model.numRows; i++) {
             int[] cols = model.rowColIdx[i];
             double[] vals = model.rowVal[i];
@@ -259,9 +259,190 @@ public final class CutManager {
                 tryMirOnRow(cols, vals, -1.0, -model.rowLhs[i], xLp, nodeLb, nodeUb, minEfficacy, out);
             }
         }
-        // Keep compiler happy about n
-        if (n < 0) {
+        if (isRoot) {
+            generateAggregatedMirCuts(xLp, nodeLb, nodeUb, minEfficacy, out);
+        }
+    }
+
+    /**
+     * Marchand-Wolsey 2-row aggregation + c-MIR at the root node.
+     * Combines two tight/nearly-tight sparse rows to cancel an active continuous linking variable
+     * (essential for fixed-charge network problems like bell3a/bell5 where demands live in
+     * pure-continuous rows and capacities live in zero-RHS rows).
+     */
+    private void generateAggregatedMirCuts(double[] xLp, double[] nodeLb, double[] nodeUb,
+            double minEfficacy, List<Cut> out) {
+        int m = model.numRows;
+        int n = model.numVars;
+        if (m < 2 || m > 2000) {
             return;
+        }
+        int[][] colRows = model.getColRowsForPropagation(m, 48);
+
+        // Identify tight/nearly-tight directional base rows (rowIdx, sign: +1 for <= rhs, -1 for >= lhs)
+        double[] rowAct = new double[m];
+        boolean[] tightRhs = new boolean[m];
+        boolean[] tightLhs = new boolean[m];
+        for (int i = 0; i < m; i++) {
+            int[] cols = model.rowColIdx[i];
+            if (cols.length < 2 || cols.length > 48) {
+                continue;
+            }
+            double[] vals = model.rowVal[i];
+            double act = 0.0;
+            for (int k = 0; k < cols.length; k++) {
+                act += vals[k] * xLp[cols[k]];
+            }
+            rowAct[i] = act;
+            if (!Double.isInfinite(model.rowRhs[i])) {
+                double slack = model.rowRhs[i] - act;
+                tightRhs[i] = slack >= -1e-4 * (1.0 + Math.abs(model.rowRhs[i]))
+                        && slack <= 1e-2 * (1.0 + Math.abs(model.rowRhs[i]));
+            }
+            if (!Double.isInfinite(model.rowLhs[i])) {
+                double slack = act - model.rowLhs[i];
+                tightLhs[i] = slack >= -1e-4 * (1.0 + Math.abs(model.rowLhs[i]))
+                        && slack <= 1e-2 * (1.0 + Math.abs(model.rowLhs[i]));
+            }
+        }
+
+        double[] aggDense = new double[n];
+        int[] aggIdx = new int[n];
+        boolean[] aggIn = new boolean[n];
+        int pairsTried = 0;
+        final int MAX_PAIRS = 400;
+
+        for (int r1 = 0; r1 < m && pairsTried < MAX_PAIRS; r1++) {
+            if (!tightRhs[r1] && !tightLhs[r1]) {
+                continue;
+            }
+            int[] c1 = model.rowColIdx[r1];
+            double[] v1 = model.rowVal[r1];
+
+            for (int passSign = 0; passSign < 2 && pairsTried < MAX_PAIRS; passSign++) {
+                double s1;
+                double b1;
+                if (passSign == 0) {
+                    if (!tightRhs[r1]) continue;
+                    s1 = 1.0;
+                    b1 = model.rowRhs[r1];
+                } else {
+                    if (!tightLhs[r1]) continue;
+                    s1 = -1.0;
+                    b1 = -model.rowLhs[r1];
+                }
+                if (Math.abs(b1) <= 1e-9) {
+                    continue; // prioritize rows with nonzero RHS as base row r1
+                }
+
+                // Try cancelling an active continuous variable in r1 using a tight row r2
+                for (int k1 = 0; k1 < c1.length && pairsTried < MAX_PAIRS; k1++) {
+                    int linkVar = c1[k1];
+                    if (model.varType[linkVar] != MipModel.VAR_CONTINUOUS) {
+                        continue;
+                    }
+                    // Prefer continuous variable strictly away from its finite bounds
+                    boolean awayLb = Double.isInfinite(nodeLb[linkVar]) || xLp[linkVar] > nodeLb[linkVar] + 1e-6;
+                    boolean awayUb = Double.isInfinite(nodeUb[linkVar]) || xLp[linkVar] < nodeUb[linkVar] - 1e-6;
+                    if (!awayLb || !awayUb) {
+                        continue;
+                    }
+                    double a1 = s1 * v1[k1];
+                    if (Math.abs(a1) < 1e-9) {
+                        continue;
+                    }
+
+                    int[] inc = colRows[linkVar];
+                    for (int t = 0; t < inc.length && pairsTried < MAX_PAIRS; t++) {
+                        int r2 = inc[t];
+                        if (r2 == r1 || (!tightRhs[r2] && !tightLhs[r2])) {
+                            continue;
+                        }
+                        int[] c2 = model.rowColIdx[r2];
+                        double[] v2 = model.rowVal[r2];
+                        double rawA2 = 0.0;
+                        boolean hasIntInR2 = false;
+                        for (int k2 = 0; k2 < c2.length; k2++) {
+                            if (c2[k2] == linkVar) {
+                                rawA2 = v2[k2];
+                            }
+                            if (model.varType[c2[k2]] != MipModel.VAR_CONTINUOUS) {
+                                hasIntInR2 = true;
+                            }
+                        }
+                        if (!hasIntInR2 || Math.abs(rawA2) < 1e-9) {
+                            continue;
+                        }
+
+                        // Choose s2 so that s2 * rawA2 has opposite sign to a1 (multiplier mu2 > 0)
+                        double s2;
+                        double b2;
+                        if (a1 * rawA2 < 0.0) {
+                            if (!tightRhs[r2]) continue;
+                            s2 = 1.0;
+                            b2 = model.rowRhs[r2];
+                        } else {
+                            if (!tightLhs[r2]) continue;
+                            s2 = -1.0;
+                            b2 = -model.rowLhs[r2];
+                        }
+                        double a2 = s2 * rawA2;
+                        double mu2 = -a1 / a2; // strictly > 0
+                        if (mu2 < 1e-5 || mu2 > 1e5) {
+                            continue;
+                        }
+
+                        // Build aggregated row: (s1 * r1) + mu2 * (s2 * r2) <= b1 + mu2 * b2
+                        int cnt = 0;
+                        for (int p = 0; p < c1.length; p++) {
+                            int col = c1[p];
+                            double coeff = s1 * v1[p];
+                            aggIn[col] = true;
+                            aggIdx[cnt++] = col;
+                            aggDense[col] = coeff;
+                        }
+                        for (int p = 0; p < c2.length; p++) {
+                            int col = c2[p];
+                            double coeff = mu2 * s2 * v2[p];
+                            if (!aggIn[col]) {
+                                aggIn[col] = true;
+                                aggIdx[cnt++] = col;
+                                aggDense[col] = coeff;
+                            } else {
+                                aggDense[col] += coeff;
+                            }
+                        }
+
+                        int clean = 0;
+                        for (int p = 0; p < cnt; p++) {
+                            if (Math.abs(aggDense[aggIdx[p]]) > 1e-11) {
+                                clean++;
+                            }
+                        }
+                        if (clean >= 2 && clean <= 80) {
+                            int[] aCols = new int[clean];
+                            double[] aVals = new double[clean];
+                            int q = 0;
+                            for (int p = 0; p < cnt; p++) {
+                                int col = aggIdx[p];
+                                double val = aggDense[col];
+                                if (Math.abs(val) > 1e-11) {
+                                    aCols[q] = col;
+                                    aVals[q] = val;
+                                    q++;
+                                }
+                            }
+                            pairsTried++;
+                            tryMirOnRow(aCols, aVals, 1.0, b1 + mu2 * b2, xLp, nodeLb, nodeUb, minEfficacy, out);
+                        }
+                        for (int p = 0; p < cnt; p++) {
+                            int col = aggIdx[p];
+                            aggDense[col] = 0.0;
+                            aggIn[col] = false;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -301,76 +482,90 @@ public final class CutManager {
             return;
         }
 
-        // Try scaling by |a_k| for fractional integer variables (up to 4 scales per row)
+        // Try scaling by |a_k| for integer variables (fractional first, then other integer scales; up to 6 unique scales)
+        double[] triedScales = new double[6];
         int trials = 0;
-        for (int s = 0; s < len && trials < 4; s++) {
-            int js = cols[s];
-            if (model.varType[js] == MipModel.VAR_CONTINUOUS) {
-                continue;
-            }
-            double frac = xLp[js] - Math.floor(xLp[js]);
-            if (frac <= 0.02 || frac >= 0.98) {
-                continue;
-            }
-            double scale = Math.abs(vals[s]);
-            if (scale < 1e-8) {
-                continue;
-            }
-            trials++;
-
-            double bHat = bPrime / scale;
-            double f0 = bHat - Math.floor(bHat);
-            if (f0 < 1e-4 || f0 > 1.0 - 1e-4) {
-                continue;
-            }
-            double floorB = Math.floor(bHat);
-            double oneMinusF0 = 1.0 - f0;
-
-            int nzCount = 0;
-            double cutRhs = floorB;
-
-            for (int k = 0; k < len; k++) {
-                int j = cols[k];
-                double a = (rowSign * vals[k]) * (complemented[k] ? -1.0 : 1.0);
-                double aHat = a / scale;
-                double alpha;
-                if (model.varType[j] != MipModel.VAR_CONTINUOUS) {
-                    double fl = Math.floor(aHat);
-                    double fj = aHat - fl;
-                    alpha = fl + Math.max(0.0, fj - f0) / oneMinusF0;
-                } else {
-                    alpha = (aHat < 0.0) ? (aHat / oneMinusF0) : 0.0;
-                }
-                if (Math.abs(alpha) <= 1e-13) {
+        for (int pass = 0; pass < 2 && trials < 6; pass++) {
+            for (int s = 0; s < len && trials < 6; s++) {
+                int js = cols[s];
+                if (model.varType[js] == MipModel.VAR_CONTINUOUS) {
                     continue;
                 }
-                if (complemented[k]) {
-                    // alpha * (ub - x) -> -alpha * x, rhs += -alpha * ub
-                    if (!inNz[j]) {
-                        inNz[j] = true;
-                        nzIdx[nzCount++] = j;
-                        denseCut[j] = -alpha;
-                    } else {
-                        denseCut[j] -= alpha;
-                    }
-                    cutRhs -= alpha * nodeUb[j];
-                } else {
-                    // alpha * (x - lb) -> alpha * x, rhs += alpha * lb
-                    if (!inNz[j]) {
-                        inNz[j] = true;
-                        nzIdx[nzCount++] = j;
-                        denseCut[j] = alpha;
-                    } else {
-                        denseCut[j] += alpha;
-                    }
-                    cutRhs += alpha * nodeLb[j];
+                double frac = xLp[js] - Math.floor(xLp[js]);
+                boolean isFrac = (frac > 0.02 && frac < 0.98);
+                if ((pass == 0) != isFrac) {
+                    continue;
                 }
-            }
+                double scale = Math.abs(vals[s]);
+                if (scale < 1e-8) {
+                    continue;
+                }
+                boolean dup = false;
+                for (int t = 0; t < trials; t++) {
+                    if (Math.abs(triedScales[t] - scale) <= 1e-9 * scale) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) {
+                    continue;
+                }
+                triedScales[trials++] = scale;
 
-            Cut cut = buildValidatedCut(nzCount, cutRhs, Cut.CutType.MIR, xLp, minEfficacy);
-            clearDense(nzCount);
-            if (cut != null) {
-                out.add(cut);
+                double bHat = bPrime / scale;
+                double f0 = bHat - Math.floor(bHat);
+                if (f0 < 1e-4 || f0 > 1.0 - 1e-4) {
+                    continue;
+                }
+                double floorB = Math.floor(bHat);
+                double oneMinusF0 = 1.0 - f0;
+
+                int nzCount = 0;
+                double cutRhs = floorB;
+
+                for (int k = 0; k < len; k++) {
+                    int j = cols[k];
+                    double a = (rowSign * vals[k]) * (complemented[k] ? -1.0 : 1.0);
+                    double aHat = a / scale;
+                    double alpha;
+                    if (model.varType[j] != MipModel.VAR_CONTINUOUS) {
+                        double fl = Math.floor(aHat);
+                        double fj = aHat - fl;
+                        alpha = fl + Math.max(0.0, fj - f0) / oneMinusF0;
+                    } else {
+                        alpha = (aHat < 0.0) ? (aHat / oneMinusF0) : 0.0;
+                    }
+                    if (Math.abs(alpha) <= 1e-13) {
+                        continue;
+                    }
+                    if (complemented[k]) {
+                        // alpha * (ub - x) -> -alpha * x, rhs += -alpha * ub
+                        if (!inNz[j]) {
+                            inNz[j] = true;
+                            nzIdx[nzCount++] = j;
+                            denseCut[j] = -alpha;
+                        } else {
+                            denseCut[j] -= alpha;
+                        }
+                        cutRhs -= alpha * nodeUb[j];
+                    } else {
+                        // alpha * (x - lb) -> alpha * x, rhs += alpha * lb
+                        if (!inNz[j]) {
+                            inNz[j] = true;
+                            nzIdx[nzCount++] = j;
+                            denseCut[j] = alpha;
+                        } else {
+                            denseCut[j] += alpha;
+                        }
+                        cutRhs += alpha * nodeLb[j];
+                    }
+                }
+
+                Cut cut = buildValidatedCut(nzCount, cutRhs, Cut.CutType.MIR, xLp, minEfficacy);
+                clearDense(nzCount);
+                if (cut != null) {
+                    out.add(cut);
+                }
             }
         }
     }
@@ -682,9 +877,11 @@ public final class CutManager {
 
     private void tryFlowCoverOnRow(int[] cols, double[] vals, double rowSign, double rhs,
             double[] xLp, double[] nodeLb, double[] nodeUb, double minEfficacy, List<Cut> out) {
-        // Simple generalized flow cover when all non-VUB variables are bounded below/above and VUBs have y <= u*z, y >= 0
+        // Generalized flow cover (C+, N-): supports both inflow (a > 0, VUB y <= u*z)
+        // and nonnegative outflow terms (a < 0, y >= 0, kept directly on LHS even if ub == +inf)
         int len = cols.length;
         List<Integer> flowIdx = new ArrayList<>();
+        List<Integer> negKeepIdx = new ArrayList<>();
         double adjRhs = rhs;
 
         for (int k = 0; k < len; k++) {
@@ -694,14 +891,19 @@ public final class CutManager {
             if (a > 1e-9 && vub != null && nodeLb[j] >= -1e-9
                     && nodeLb[vub.binVar] >= -1e-9 && nodeUb[vub.binVar] <= 1.0 + 1e-9) {
                 flowIdx.add(k);
-            } else {
-                // Relax non-VUB term safely
-                if (a > 0.0) {
-                    if (Double.isInfinite(nodeLb[j])) return;
-                    adjRhs -= a * nodeLb[j];
-                } else if (a < 0.0) {
-                    if (Double.isInfinite(nodeUb[j])) return;
+            } else if (a > 0.0) {
+                if (Double.isInfinite(nodeLb[j])) return;
+                adjRhs -= a * nodeLb[j];
+            } else if (a < 0.0) {
+                if (nodeLb[j] >= -1e-9) {
+                    // Keep nonnegative outflow term directly on LHS: strictly tighter and handles ub == +inf
+                    negKeepIdx.add(k);
+                } else if (!Double.isInfinite(nodeUb[j])) {
                     adjRhs -= a * nodeUb[j];
+                } else if (vub != null && nodeUb[vub.binVar] <= 1.0 + 1e-9) {
+                    adjRhs -= a * vub.coeff;
+                } else {
+                    return;
                 }
             }
         }
@@ -710,7 +912,7 @@ public final class CutManager {
             return;
         }
 
-        // Sort flow vars by fractional binary z^* descending
+        // Sort positive VUB flow vars by fractional binary z^* descending
         Collections.sort(flowIdx, new Comparator<Integer>() {
             @Override
             public int compare(Integer k1, Integer k2) {
@@ -738,7 +940,8 @@ public final class CutManager {
             return;
         }
 
-        // Valid simple flow cover cut: sum_{j in C} (a_j y_j + max(0, m_j - lambda)*(1 - z_j)) <= adjRhs
+        // Valid generalized flow cover cut:
+        // sum_{j in C+} (a_j y_j + max(0, m_j - lambda)*(1 - z_j)) + sum_{k in N-} a_k y_k <= adjRhs
         int nzCount = 0;
         double cutRhs = adjRhs;
         for (int t = 0; t < cover.size(); t++) {
@@ -766,6 +969,18 @@ public final class CutManager {
                     denseCut[z] -= coeffZ;
                 }
                 cutRhs -= coeffZ;
+            }
+        }
+        for (int t = 0; t < negKeepIdx.size(); t++) {
+            int k = negKeepIdx.get(t);
+            int j = cols[k];
+            double a = rowSign * vals[k]; // negative
+            if (!inNz[j]) {
+                inNz[j] = true;
+                nzIdx[nzCount++] = j;
+                denseCut[j] = a;
+            } else {
+                denseCut[j] += a;
             }
         }
 
@@ -806,7 +1021,8 @@ public final class CutManager {
         if (cleanLen == 0 || normSq <= 1e-24) {
             return null;
         }
-        if (maxAbs / minAbs > 1e5) {
+        double maxRatio = (type == Cut.CutType.FLOW_COVER || type == Cut.CutType.MIR) ? 1e6 : 1e5;
+        if (maxAbs / minAbs > maxRatio) {
             return null;
         }
 

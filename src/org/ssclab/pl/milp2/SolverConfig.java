@@ -24,6 +24,8 @@ public final class SolverConfig {
     public boolean enableCuts = true;
     public boolean enableHeuristics = true;
     public boolean enableStrongBranching = true;
+    public boolean enableRins = true;
+    public boolean enableRootProbing = true;
 
     public int maxCutRoundsRoot = 12;
     public int maxCutRoundsTree = 1;
@@ -76,9 +78,40 @@ public final class SolverConfig {
         this.enableCuts = src.enableCuts;
         this.enableHeuristics = src.enableHeuristics;
         this.enableStrongBranching = src.enableStrongBranching;
+        this.enableRins = src.enableRins;
+        this.enableRootProbing = src.enableRootProbing;
     }
 
     SolverConfig withJustTakeFeasible(boolean justTakeFeasible) {
         return new SolverConfig(this, 1, justTakeFeasible);
+    }
+
+    SolverConfig forRinsSubMip(int subMaxSimplexes) {
+        SolverConfig sub = new SolverConfig(this, 1, false);
+        sub.enableCuts = false;
+        sub.enableStrongBranching = false;
+        sub.enableRins = false;
+        sub.enableRootProbing = false;
+        return new SolverConfig(sub, subMaxSimplexes);
+    }
+
+    private SolverConfig(SolverConfig src, int overrideMaxSimplexes) {
+        this.primalTol = src.primalTol;
+        this.dualTol = src.dualTol;
+        this.intTol = src.intTol;
+        this.feasCheckTol = src.feasCheckTol;
+        this.pivotTol = src.pivotTol;
+        this.zeroTol = src.zeroTol;
+        this.zeroReducedCostTol = src.zeroReducedCostTol;
+        this.numThreads = 1;
+        this.maxSimplexes = overrideMaxSimplexes;
+        this.maxLpIterations = Math.min(src.maxLpIterations, 50_000);
+        this.justTakeFeasible = false;
+        this.enablePresolve = true;
+        this.enableCuts = false;
+        this.enableHeuristics = true;
+        this.enableStrongBranching = false;
+        this.enableRins = false;
+        this.enableRootProbing = false;
     }
 }

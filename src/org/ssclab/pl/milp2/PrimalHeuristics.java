@@ -255,6 +255,84 @@ public final class PrimalHeuristics {
         return null;
     }
 
+    /**
+     * Relaxation Induced Neighborhood Search (RINS): fixes integer/binary variables where the
+     * current node LP relaxation agrees with the incumbent solution, then solves a small
+     * node-limited sub-MIP to discover improved primal incumbents early.
+     * Returns a verified original-space solution vector, or null.
+     */
+    public static double[] tryRins(
+            MipModel treeModel,
+            MipModel original,
+            Presolver.PostsolveMap postMap,
+            double[] xLp,
+            double[] incumbentOrig,
+            SolverConfig config) {
+        if (xLp == null || incumbentOrig == null || treeModel == null || postMap == null) {
+            return null;
+        }
+        int n = treeModel.numVars;
+        if (n < 6 || xLp.length < n) {
+            return null;
+        }
+
+        double[] rinsLb = treeModel.copyLb();
+        double[] rinsUb = treeModel.copyUb();
+        int totalInts = 0;
+        int fixedInts = 0;
+
+        for (int j = 0; j < n; j++) {
+            if (treeModel.varType[j] == MipModel.VAR_CONTINUOUS || treeModel.isSemicont[j]) {
+                continue;
+            }
+            if (rinsUb[j] - rinsLb[j] <= 1e-6) {
+                continue;
+            }
+            totalInts++;
+            int origIdx = postMap.presolvedToOrig[j];
+            if (origIdx < 0 || origIdx >= incumbentOrig.length) {
+                continue;
+            }
+            double incVal = incumbentOrig[origIdx];
+            if (Math.abs(xLp[j] - incVal) <= 1e-4) {
+                double iv = Math.rint(incVal);
+                if (iv == -0.0) iv = 0.0;
+                if (iv >= rinsLb[j] - 1e-6 && iv <= rinsUb[j] + 1e-6) {
+                    rinsLb[j] = iv;
+                    rinsUb[j] = iv;
+                    fixedInts++;
+                }
+            }
+        }
+
+        int freeInts = totalInts - fixedInts;
+        if (fixedInts < 3 || freeInts < 1 || freeInts > Math.min(80, (totalInts * 3) / 4)) {
+            return null;
+        }
+
+        try {
+            MipModel subModel = new MipModel(
+                    n, treeModel.numRows, treeModel.maximize, treeModel.obj, treeModel.objOffset,
+                    rinsLb, rinsUb, treeModel.varType,
+                    treeModel.isSemicont, treeModel.semiLower, treeModel.semiUpper,
+                    treeModel.varNames, treeModel.rowColIdx, treeModel.rowVal,
+                    treeModel.rowLhs, treeModel.rowRhs, treeModel.sosConstraints);
+            SolverConfig subCfg = config.forRinsSubMip(150);
+            BranchAndCutSolver subSolver = new BranchAndCutSolver(subModel, subCfg);
+            BranchAndCutSolver.SolveOutcome out = subSolver.solve();
+            if (out != null && out.incumbentValues != null) {
+                double[] origCand = postMap.unmapSolution(out.incumbentValues);
+                original.snapIntegers(origCand);
+                if (original.verifyFeasibility(origCand, config)) {
+                    return origCand;
+                }
+            }
+        } catch (Throwable ignored) {
+            // Heuristic sub-MIP failures must never disrupt the main B&C search
+        }
+        return null;
+    }
+
     private static void restoreSolver(DualSimplexSolver solver, int savedRows, BasisSnapshot snap,
             double[] nodeLb, double[] nodeUb) {
         if (solver.getNumRows() > savedRows) {

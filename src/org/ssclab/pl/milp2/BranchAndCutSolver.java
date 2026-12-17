@@ -56,6 +56,8 @@ public final class BranchAndCutSolver {
     private final AtomicBoolean hitMaxSimplex = new AtomicBoolean(false);
     private final AtomicBoolean workerError = new AtomicBoolean(false);
     private final AtomicReference<Throwable> workerFailure = new AtomicReference<>(null);
+    private final AtomicBoolean rinsRunning = new AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicLong nextRinsNode = new java.util.concurrent.atomic.AtomicLong(250L);
     private volatile double minUnresolvedBound = Double.POSITIVE_INFINITY;
     private final Object unresolvedLock = new Object();
     private DualSimplexSolver polishSolver;
@@ -328,14 +330,40 @@ public final class BranchAndCutSolver {
         this.propColRows = this.treeModel.getColRowsForPropagation(pModel.numRows, 64);
         this.pseudoCosts = new PseudoCostTable(treeModel.numVars);
 
-        // Create initial branch children from root LP solution
+        // Root binary probing: discover global fixings, tightened bounds, and deeper conflict-graph edges
+        if (config.enableRootProbing && treeModel.numRows > 0 && treeModel.hasIntegerOrBinaryVars()) {
+            if (!runRootBinaryProbing(pRoot.primalValues, rootLb, rootUb)) {
+                if (incumbentValues != null) {
+                    stats.bestBound = stats.incumbentObj;
+                    return new SolveOutcome(SolutionType.OPTIMUM, relaxedValues, incumbentValues, stats);
+                }
+                return new SolveOutcome(SolutionType.VUOTUM, relaxedValues, null, stats);
+            }
+        }
+
+        // Create initial branch children from root LP solution (re-syncing LP if probing tightened bounds)
         DualSimplexSolver treeRootSolver = new DualSimplexSolver(treeModel, config);
         BasisSnapshot rootSnap = (rootCuts.isEmpty() || (pRoot.basis != null && pRoot.basis.numRows == treeModel.numRows))
                 ? pRoot.basis
                 : null;
         if (rootSnap != null) {
-            // Sync solver state for strong branching at root
-            treeRootSolver.warmStartSolve(rootSnap, rootLb, rootUb, config.maxLpIterations, false);
+            DualSimplexSolver.LpResult reRoot = treeRootSolver.warmStartSolve(rootSnap, rootLb, rootUb, config.maxLpIterations, false);
+            if (reRoot.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
+                if (incumbentValues != null) {
+                    stats.bestBound = stats.incumbentObj;
+                    return new SolveOutcome(SolutionType.OPTIMUM, relaxedValues, incumbentValues, stats);
+                }
+                return new SolveOutcome(SolutionType.VUOTUM, relaxedValues, null, stats);
+            }
+            if (reRoot.status == DualSimplexSolver.LpStatus.OPTIMAL && reRoot.primalValues != null) {
+                pRoot = reRoot;
+                rootSnap = reRoot.basis;
+                if (pRoot.objVal >= globalCutoff - 1e-9 && incumbentValues != null) {
+                    stats.bestBound = stats.incumbentObj;
+                    SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
+                    return new SolveOutcome(st, relaxedValues, incumbentValues, stats);
+                }
+            }
         }
 
         BranchingStrategy.BranchDecision rootDec = BranchingStrategy.selectBranch(
@@ -453,6 +481,7 @@ public final class BranchAndCutSolver {
         double[] workLb = new double[n];
         double[] workUb = new double[n];
         NodePropagator propagator = new NodePropagator(treeModel, propColRows, conflictGraph);
+        BranchingStrategy.Scratch branchScratch = new BranchingStrategy.Scratch(n);
         ArrayDeque<SearchNode> localDfsStack = new ArrayDeque<>();
         long localNodeCount = 0L;
 
@@ -608,6 +637,31 @@ public final class BranchAndCutSolver {
                         }
                     }
 
+                    // Occasional RINS primal improvement heuristic (at most 1 thread at a time, exponential backoff)
+                    if (config.enableHeuristics && config.enableRins && incumbentValues != null
+                            && res.objVal < globalCutoff - 1e-4) {
+                        long explored = stats.nodesExplored.get();
+                        long target = nextRinsNode.get();
+                        if (explored >= target && nextRinsNode.compareAndSet(target, target * 4L)) {
+                            if (rinsRunning.compareAndSet(false, true)) {
+                                try {
+                                    double[] incSnap = incumbentValues;
+                                    double[] rinsCand = PrimalHeuristics.tryRins(
+                                            treeModel, originalModel, postMap, res.primalValues, incSnap, config);
+                                    if (rinsCand != null) {
+                                        tryUpdateIncumbent(rinsCand, true);
+                                        if (res.objVal >= globalCutoff - 1e-9 || queue.isStopRequested()) {
+                                            current = null;
+                                            continue;
+                                        }
+                                    }
+                                } finally {
+                                    rinsRunning.set(false);
+                                }
+                            }
+                        }
+                    }
+
                     // Reduced-cost variable fixing (when incumbent exists and LP basis/duals are exact)
                     if (incumbentValues != null && res.basis != null && res.reducedCosts != null) {
                         int rcFixed = propagator.applyReducedCostFixing(
@@ -643,7 +697,7 @@ public final class BranchAndCutSolver {
                     BranchingStrategy.BranchDecision dec = BranchingStrategy.selectBranch(
                             treeModel, (res.basis != null ? solver : null), pseudoCosts,
                             res.primalValues, workLb, workUb, res.objVal,
-                            globalCutoff, current.depth, config, stats);
+                            globalCutoff, current.depth, config, stats, branchScratch);
 
                     if (dec == null) {
                         // All integer/SOS/semicont conditions satisfied in treeModel; verify/polish in originalModel
@@ -893,6 +947,123 @@ public final class BranchAndCutSolver {
                 minUnresolvedBound = parentBound;
             }
         }
+    }
+
+    /**
+     * Lightweight root binary probing using NodePropagator:
+     * Tests x_j = 0 and x_j = 1 on up to 80 unfixed binary variables (fractional first) to detect:
+     * - global fixings (if one branch is infeasible),
+     * - global bound tightenings (intersection of both feasible branches),
+     * - indirect conflict-graph edges between binary literals.
+     * Returns false if the problem is proven globally infeasible.
+     */
+    private boolean runRootBinaryProbing(double[] xRoot, double[] rootLb, double[] rootUb) {
+        int n = treeModel.numVars;
+        int[] candidates = new int[Math.min(80, n)];
+        int candCount = 0;
+
+        // Pass 1: fractional binary vars first; Pass 2: remaining unfixed binary vars
+        for (int pass = 0; pass < 2 && candCount < candidates.length; pass++) {
+            for (int j = 0; j < n && candCount < candidates.length; j++) {
+                if (treeModel.varType[j] != MipModel.VAR_BINARY || treeModel.isSemicont[j]) {
+                    continue;
+                }
+                if (rootUb[j] - rootLb[j] <= 0.5 || propColRows[j].length == 0) {
+                    continue;
+                }
+                boolean isFrac = (xRoot != null && j < xRoot.length && xRoot[j] > 0.01 && xRoot[j] < 0.99);
+                if ((pass == 0) != isFrac) {
+                    continue;
+                }
+                candidates[candCount++] = j;
+            }
+        }
+        if (candCount == 0) {
+            return true;
+        }
+
+        NodePropagator prop = new NodePropagator(treeModel, propColRows, conflictGraph);
+        double[] lb0 = new double[n];
+        double[] ub0 = new double[n];
+        double[] lb1 = new double[n];
+        double[] ub1 = new double[n];
+
+        for (int c = 0; c < candCount; c++) {
+            int j = candidates[c];
+            if (rootUb[j] - rootLb[j] <= 0.5) {
+                continue;
+            }
+
+            // Probe x_j = 0
+            System.arraycopy(rootLb, 0, lb0, 0, n);
+            System.arraycopy(rootUb, 0, ub0, 0, n);
+            ub0[j] = 0.0;
+            boolean ok0 = prop.propagateSingle(j, lb0, ub0, null);
+
+            // Probe x_j = 1
+            System.arraycopy(rootLb, 0, lb1, 0, n);
+            System.arraycopy(rootUb, 0, ub1, 0, n);
+            lb1[j] = 1.0;
+            boolean ok1 = prop.propagateSingle(j, lb1, ub1, null);
+
+            if (!ok0 && !ok1) {
+                return false; // globally infeasible!
+            }
+            if (!ok0) {
+                // Must have x_j = 1 globally
+                rootLb[j] = 1.0;
+                treeModel.lb[j] = 1.0;
+                if (!prop.propagateSingle(j, rootLb, rootUb, null)) {
+                    return false;
+                }
+                System.arraycopy(rootLb, 0, treeModel.lb, 0, n);
+                System.arraycopy(rootUb, 0, treeModel.ub, 0, n);
+                continue;
+            }
+            if (!ok1) {
+                // Must have x_j = 0 globally
+                rootUb[j] = 0.0;
+                treeModel.ub[j] = 0.0;
+                if (!prop.propagateSingle(j, rootLb, rootUb, null)) {
+                    return false;
+                }
+                System.arraycopy(rootLb, 0, treeModel.lb, 0, n);
+                System.arraycopy(rootUb, 0, treeModel.ub, 0, n);
+                continue;
+            }
+
+            // Both branches feasible: extract implied conflicts & common bound tightenings
+            for (int k = 0; k < n; k++) {
+                if (k == j) {
+                    continue;
+                }
+                // Common global bound tightening across both branches
+                double commonLb = Math.min(lb0[k], lb1[k]);
+                if (commonLb > rootLb[k] + 1e-6 * (1.0 + Math.abs(rootLb[k]))) {
+                    rootLb[k] = Math.min(rootUb[k], commonLb);
+                    treeModel.lb[k] = rootLb[k];
+                }
+                double commonUb = Math.max(ub0[k], ub1[k]);
+                if (commonUb < rootUb[k] - 1e-6 * (1.0 + Math.abs(rootUb[k]))) {
+                    rootUb[k] = Math.max(rootLb[k], commonUb);
+                    treeModel.ub[k] = rootUb[k];
+                }
+                // Record newly discovered binary implications in conflictGraph
+                if (conflictGraph != null && treeModel.varType[k] == MipModel.VAR_BINARY && rootUb[k] - rootLb[k] > 0.5) {
+                    if (ub0[k] <= 1e-6) {
+                        conflictGraph.addConflict(2 * j + 1, 2 * k); // (x_j=0) => (x_k=0), conflicts with (x_k=1)
+                    } else if (lb0[k] >= 1.0 - 1e-6) {
+                        conflictGraph.addConflict(2 * j + 1, 2 * k + 1); // (x_j=0) => (x_k=1), conflicts with (x_k=0)
+                    }
+                    if (ub1[k] <= 1e-6) {
+                        conflictGraph.addConflict(2 * j, 2 * k); // (x_j=1) => (x_k=0), conflicts with (x_k=1)
+                    } else if (lb1[k] >= 1.0 - 1e-6) {
+                        conflictGraph.addConflict(2 * j, 2 * k + 1); // (x_j=1) => (x_k=1), conflicts with (x_k=0)
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     private synchronized boolean tryPolishAndUpdateIncumbent(double[] origX) {

@@ -52,6 +52,52 @@ public final class PseudoCostTable {
     }
 
     /**
+     * Computes a consistent snapshot of pseudo-cost scores, degradation estimates, and reliability
+     * flags for all fractional candidates under a single lock acquisition (zero boxing, 1 lock/node).
+     * Returns true if at least one candidate is unreliable (needs strong branching).
+     */
+    public synchronized boolean fillCandidateSnapshot(
+            int[] vars, int count,
+            double[] xLp, double[] nodeLb, double[] nodeUb, double[] obj,
+            int reliabilityThreshold,
+            double[] outScores, double[] outDownDeg, double[] outUpDeg, boolean[] outReliable) {
+        boolean anyUnreliable = false;
+        double gDownAvg = (globalDownCount > 0) ? (globalDownSum / globalDownCount) : -1.0;
+        double gUpAvg = (globalUpCount > 0) ? (globalUpSum / globalUpCount) : -1.0;
+
+        for (int i = 0; i < count; i++) {
+            int j = vars[i];
+            double v = xLp[j];
+            if (!Double.isInfinite(nodeLb[j]) && v < nodeLb[j]) v = nodeLb[j];
+            if (!Double.isInfinite(nodeUb[j]) && v > nodeUb[j]) v = nodeUb[j];
+            double fDown = v - Math.floor(v);
+            double fUp = 1.0 - fDown;
+            double absCj = Math.abs(obj[j]);
+
+            double avgD = (downCount[j] > 0)
+                    ? (downSum[j] / downCount[j])
+                    : (gDownAvg >= 0.0 ? gDownAvg : Math.max(1e-3, absCj));
+            double avgU = (upCount[j] > 0)
+                    ? (upSum[j] / upCount[j])
+                    : (gUpAvg >= 0.0 ? gUpAvg : Math.max(1e-3, absCj));
+
+            double estD = avgD * fDown;
+            double estU = avgU * fUp;
+            double s = Math.max(estD, 1e-6) * Math.max(estU, 1e-6);
+
+            outScores[j] = Double.isNaN(s) ? 0.0 : s;
+            outDownDeg[j] = (downCount[j] > 0 ? (downSum[j] / downCount[j]) : (gDownAvg >= 0.0 ? gDownAvg : 1e-3)) * fDown;
+            outUpDeg[j] = (upCount[j] > 0 ? (upSum[j] / upCount[j]) : (gUpAvg >= 0.0 ? gUpAvg : 1e-3)) * fUp;
+            boolean rel = downCount[j] >= reliabilityThreshold && upCount[j] >= reliabilityThreshold;
+            outReliable[j] = rel;
+            if (!rel) {
+                anyUnreliable = true;
+            }
+        }
+        return anyUnreliable;
+    }
+
+    /**
      * Computes a consistent snapshot of pseudo-cost scores for all candidate variables
      * under a single lock acquisition, preventing concurrent mutation during sorting
      * and eliminating O(K log K) lock contention across worker threads.

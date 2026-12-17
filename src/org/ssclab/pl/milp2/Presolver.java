@@ -53,27 +53,33 @@ public final class Presolver {
     /**
      * Undirected conflict graph among binary variables (and complements).
      * Node id: 2*v for (x_v = 1), 2*v + 1 for (x_v = 0).
+     * Backed by a flat primitive int[][] table for zero-boxing O(1) lookup during B&C propagation.
      */
     public static final class ConflictGraph {
+        private static final int[] EMPTY = new int[0];
+
         public final int numVars;
-        private final Map<Integer, int[]> adj = new HashMap<>();
+        private final int[][] adj;
+        private boolean hasEdges;
 
         public ConflictGraph(int numVars) {
             this.numVars = numVars;
+            this.adj = new int[Math.max(0, 2 * numVars)][];
         }
 
         public void addConflict(int litA, int litB) {
-            if (litA == litB) {
+            if (litA == litB || litA < 0 || litB < 0 || litA >= adj.length || litB >= adj.length) {
                 return;
             }
             addEdge(litA, litB);
             addEdge(litB, litA);
+            hasEdges = true;
         }
 
         private void addEdge(int u, int v) {
-            int[] cur = adj.get(u);
+            int[] cur = adj[u];
             if (cur == null) {
-                adj.put(u, new int[] { v });
+                adj[u] = new int[] { v };
                 return;
             }
             for (int x : cur) {
@@ -86,16 +92,22 @@ public final class Presolver {
             }
             int[] next = Arrays.copyOf(cur, cur.length + 1);
             next[cur.length] = v;
-            adj.put(u, next);
+            adj[u] = next;
         }
 
         public int[] getNeighbors(int lit) {
-            int[] res = adj.get(lit);
-            return res != null ? res : new int[0];
+            if (lit < 0 || lit >= adj.length) {
+                return EMPTY;
+            }
+            int[] res = adj[lit];
+            return (res != null) ? res : EMPTY;
         }
 
         public boolean areConflicting(int litA, int litB) {
-            int[] nb = adj.get(litA);
+            if (litA < 0 || litA >= adj.length) {
+                return false;
+            }
+            int[] nb = adj[litA];
             if (nb == null) {
                 return false;
             }
@@ -108,7 +120,7 @@ public final class Presolver {
         }
 
         public boolean isEmpty() {
-            return adj.isEmpty();
+            return !hasEdges;
         }
     }
 
@@ -757,12 +769,17 @@ public final class Presolver {
             double aCont = 0.0;
             double aBin = 0.0;
 
-            if (model.varType[j0] != MipModel.VAR_BINARY && model.varType[j1] == MipModel.VAR_BINARY) {
+            boolean is01_0 = (model.varType[j0] == MipModel.VAR_BINARY)
+                    || (model.varType[j0] == MipModel.VAR_INTEGER && model.lb[j0] >= -1e-9 && model.ub[j0] <= 1.0 + 1e-9);
+            boolean is01_1 = (model.varType[j1] == MipModel.VAR_BINARY)
+                    || (model.varType[j1] == MipModel.VAR_INTEGER && model.lb[j1] >= -1e-9 && model.ub[j1] <= 1.0 + 1e-9);
+
+            if (!is01_0 && is01_1) {
                 contCol = j0;
                 binCol = j1;
                 aCont = a0;
                 aBin = a1;
-            } else if (model.varType[j1] != MipModel.VAR_BINARY && model.varType[j0] == MipModel.VAR_BINARY) {
+            } else if (!is01_1 && is01_0) {
                 contCol = j1;
                 binCol = j0;
                 aCont = a1;
@@ -780,7 +797,10 @@ public final class Presolver {
                 double coeff = -aBin / aCont;
                 double constant = model.rowRhs[i] / aCont;
                 if (Math.abs(constant) <= 1e-9 && coeff > 0.0) {
-                    vubMap.put(contCol, new VubInfo(binCol, coeff, 0.0));
+                    VubInfo prev = vubMap.get(contCol);
+                    if (prev == null || coeff < prev.coeff) {
+                        vubMap.put(contCol, new VubInfo(binCol, coeff, 0.0));
+                    }
                 }
             }
             // Check aCont * y + aBin * z >= lhs -> (-aCont)*y + (-aBin)*z <= -lhs
@@ -788,7 +808,10 @@ public final class Presolver {
                 double coeff = aBin / (-aCont);
                 double constant = (-model.rowLhs[i]) / (-aCont);
                 if (Math.abs(constant) <= 1e-9 && coeff > 0.0) {
-                    vubMap.put(contCol, new VubInfo(binCol, coeff, 0.0));
+                    VubInfo prev = vubMap.get(contCol);
+                    if (prev == null || coeff < prev.coeff) {
+                        vubMap.put(contCol, new VubInfo(binCol, coeff, 0.0));
+                    }
                 }
             }
         }
