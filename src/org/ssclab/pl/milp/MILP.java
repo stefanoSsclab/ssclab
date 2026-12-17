@@ -55,7 +55,8 @@ public final class MILP {
     private int numMaxSimplex = 10_000_000;
     private int numMaxIteration = 10_000_000;
     private boolean isJustTakeFeasibleSolution;
-    private MILPThreadsNumber threadNumber = MILPThreadsNumber.N_1;
+    private MILPThreadsNumber threadNumber = MILPThreadsNumber.AUTO;
+    private Integer customThreadCount = null;
     private final Meta meta = new Meta();
     private String title;
 
@@ -372,13 +373,44 @@ public final class MILP {
 
     public MILP setThreadsNumber(MILPThreadsNumber lpThreadsNumber) {
         this.threadNumber = Objects.requireNonNull(lpThreadsNumber, "lpThreadsNumber must not be null");
+        this.customThreadCount = null;
+        return this;
+    }
+
+    public MILP setThreadsNumber(int numThreads) {
+        if (numThreads <= 0) {
+            throw new IllegalArgumentException("numThreads must be positive: " + numThreads);
+        }
+        this.customThreadCount = numThreads;
+        try {
+            this.threadNumber = MILPThreadsNumber.valueOf("N_" + numThreads);
+        } catch (IllegalArgumentException ignored) {
+            this.threadNumber = MILPThreadsNumber.AUTO;
+        }
         return this;
     }
 
     @Deprecated
     public MILP setThreadNumber(MILPThreadsNumber lthreadNumber) {
         this.threadNumber = Objects.requireNonNull(lthreadNumber, "lthreadNumber must not be null");
+        this.customThreadCount = null;
         return this;
+    }
+
+    private int resolveEffectiveThreads() {
+        int requested = (customThreadCount != null) ? customThreadCount : threadNumber.getThread();
+        int availableCpus = Runtime.getRuntime().availableProcessors();
+        int platformMax = MILPThreadsNumber.getPlatformMaxThreads();
+        if (requested > platformMax) {
+            logger.log(
+                    SscLevel.WARNING,
+                    "Richiesti " + requested + " thread, ma sulla piattaforma corrente "
+                            + "(CPU disponibili: " + availableCpus
+                            + ", massimo supportato dal motore: " + MILPThreadsNumber.MAX_PLATFORM_THREADS
+                            + ") vengono utilizzati al massimo " + platformMax + " thread.");
+            return platformMax;
+        }
+        return Math.max(1, requested);
     }
 
     public boolean isJustTakeFeasibleSolution() {
@@ -406,8 +438,9 @@ public final class MILP {
         if (title != null) {
             logger.log(SscLevel.INFO, RB.format("it.ssc.pl.milp.MILP.msg13") + " \"" + title + "\"");
         }
-        logger.log(SscLevel.INFO, RB.format("it.ssc.pl.milp.MILP2.msg10") + threadNumber.getThread());
-        meta.put("threads", threadNumber.getThread());
+        int effectiveThreads = resolveEffectiveThreads();
+        logger.log(SscLevel.INFO, RB.format("it.ssc.pl.milp.MILP2.msg10") + effectiveThreads);
+        meta.put("threads", effectiveThreads);
         meta.put("cepsilon", epsilons.cepsilon.toString());
 
         if (!hasIntegerOrSemicontOrSos()) {
@@ -422,7 +455,7 @@ public final class MILP {
         MipModel canonicalModel = buildCanonicalModel(originalProblem);
         SolverConfig config = new SolverConfig(
                 epsilons,
-                threadNumber.getThread(),
+                effectiveThreads,
                 numMaxSimplex,
                 numMaxIteration,
                 isJustTakeFeasibleSolution);
