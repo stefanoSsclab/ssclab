@@ -27,7 +27,7 @@ public final class SolverConfig {
     public boolean enableRins = true;
     public boolean enableRootProbing = true;
 
-    public int maxCutRoundsRoot = 12;
+    public int maxCutRoundsRoot = 20;
     public int maxCutRoundsTree = 1;
     public int maxCutDepthTree = 4;
     public int maxCutsPerRoundRoot = 30;

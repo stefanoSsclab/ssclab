@@ -219,25 +219,39 @@ public final class BranchAndCutSolver {
             }
         }
 
-        // 4. Root Cut Loop
+        // 4. Root Cut Loop (soft cap 120; dynamically extended up to min(600, m) for sparse cuts while bound improves strongly)
         List<Cut> rootCuts = new ArrayList<>();
-        int maxTotalRootCuts = Math.min(120, Math.max(40, pModel.numRows / 2));
+        int softRootCutCap = Math.min(120, Math.max(40, pModel.numRows / 2));
+        int hardRootCutCap = Math.min(600, Math.max(softRootCutCap, pModel.numRows));
         if (config.enableCuts && pRoot.basis != null && pModel.numRows > 0 && pModel.hasIntegerOrBinaryVars()) {
             CutManager rootCutMgr = new CutManager(pModel, config, conflictGraph, vubMap, stats);
             double prevObj = pRoot.objVal;
             int stallCount = 0;
+            boolean lastRoundStrong = false;
 
             for (int round = 0; round < config.maxCutRoundsRoot; round++) {
                 if (pRoot.objVal >= globalCutoff - 1e-9
                         || stats.lpSolves.get() >= config.maxSimplexes
-                        || rootCuts.size() >= maxTotalRootCuts) {
+                        || rootCuts.size() >= hardRootCutCap
+                        || (rootCuts.size() >= softRootCutCap && !lastRoundStrong)) {
                     break;
                 }
                 List<Cut> newCuts = rootCutMgr.separate(rootSolver, pRoot.primalValues, rootLb, rootUb, true);
+                if (rootCuts.size() >= softRootCutCap && !newCuts.isEmpty()) {
+                    // Beyond the soft cap, only keep sparse cuts (<= 32 nnz) to keep child LP factorizations fast
+                    List<Cut> sparse = new ArrayList<>(newCuts.size());
+                    for (Cut c : newCuts) {
+                        if (c.cols.length <= 32) {
+                            sparse.add(c);
+                        }
+                    }
+                    newCuts = sparse;
+                }
                 if (newCuts.isEmpty()) {
                     break;
                 }
-                int remainingBudget = maxTotalRootCuts - rootCuts.size();
+                int activeCap = (rootCuts.size() < softRootCutCap || lastRoundStrong) ? hardRootCutCap : softRootCutCap;
+                int remainingBudget = activeCap - rootCuts.size();
                 if (newCuts.size() > remainingBudget) {
                     newCuts = new ArrayList<>(newCuts.subList(0, remainingBudget));
                 }
@@ -272,6 +286,10 @@ public final class BranchAndCutSolver {
                 }
 
                 double delta = pRoot.objVal - prevObj;
+                lastRoundStrong = delta >= 1e-4 * (1.0 + Math.abs(prevObj));
+                if (rootCuts.size() >= softRootCutCap && !lastRoundStrong) {
+                    break;
+                }
                 if (delta < 1e-6 * (1.0 + Math.abs(prevObj))) {
                     stallCount++;
                     if (stallCount >= 2) {
