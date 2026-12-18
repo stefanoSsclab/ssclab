@@ -620,7 +620,8 @@ public final class DualSimplexSolver {
                 computeBasicValues();
             }
             int[] cleanupIter = new int[1];
-            status = runDualLoop(Math.max(200, maxIter - totalIter), true, cleanupIter);
+            int cleanupCap = Math.min(Math.max(200, maxIter - totalIter), Math.max(500, 4 * m));
+            status = runDualLoop(cleanupCap, true, cleanupIter);
             totalIter += cleanupIter[0];
         }
 
@@ -699,9 +700,12 @@ public final class DualSimplexSolver {
     }
 
     private LpStatus runDualPhaseOne(int maxIter) {
-        // Save true bounds of all columns (including cuts)
+        // Save true bounds and costs of all columns (including cuts)
         double[] trueLb = Arrays.copyOf(lb, totalCols);
         double[] trueUb = Arrays.copyOf(ub, totalCols);
+        double[] savedCost = Arrays.copyOf(cost, totalCols);
+        boolean wasPerturbed = this.perturbed;
+        this.perturbed = false;
 
         // Set Phase 1 bounds in [-1, 1] and place every nonbasic variable at its dual-feasible bound
         for (int j = 0; j < totalCols; j++) {
@@ -736,7 +740,34 @@ public final class DualSimplexSolver {
 
         computeBasicValues();
         int[] iterOut = new int[1];
-        LpStatus p1 = runDualLoop(maxIter, true, iterOut);
+        // Allow anti-cycling cost perturbation during Dual Phase 1
+        LpStatus p1 = runDualLoop(maxIter, false, iterOut);
+
+        if (this.perturbed && p1 == LpStatus.OPTIMAL) {
+            // Remove temporary Phase 1 perturbation and verify exact Phase 1 optimality
+            System.arraycopy(savedCost, 0, cost, 0, totalCols);
+            this.perturbed = false;
+            refactorizeAndComputeState();
+            for (int j = 0; j < totalCols; j++) {
+                byte st = varStatus[j];
+                if (st == BasisSnapshot.BASIC || st == BasisSnapshot.FIXED) {
+                    continue;
+                }
+                if (st == BasisSnapshot.AT_LOWER && dj[j] < -config.dualTol) {
+                    varStatus[j] = BasisSnapshot.AT_UPPER;
+                } else if (st == BasisSnapshot.AT_UPPER && dj[j] > config.dualTol) {
+                    varStatus[j] = BasisSnapshot.AT_LOWER;
+                }
+            }
+            computeBasicValues();
+            int[] cleanupIter = new int[1];
+            int p1CleanupCap = Math.min(Math.max(200, maxIter - iterOut[0]), Math.max(500, 4 * m));
+            p1 = runDualLoop(p1CleanupCap, true, cleanupIter);
+        }
+
+        // Restore exact saved costs and perturbed flag before computing Phase 1 objective
+        System.arraycopy(savedCost, 0, cost, 0, totalCols);
+        this.perturbed = wasPerturbed;
 
         // Compute Phase 1 objective: sum_{j in N} d_j * x_j + c_B^T x_B
         double p1Obj = 0.0;
@@ -800,14 +831,19 @@ public final class DualSimplexSolver {
     private LpStatus runDualLoop(int maxIter, boolean disablePerturbation, int[] iterOut) {
         int iter = 0;
         int degenCount = 0;
+        int perturbLevel = 0;
         double pTol = config.primalTol;
         double dTol = config.dualTol;
         double pivTol = config.pivotTol;
 
         while (iter < maxIter) {
-            // 1. DSE pricing: find leaving basic variable row r with largest infeas^2 / dseWeight
+            boolean useBland = (disablePerturbation && degenCount >= 40)
+                    || (perturbLevel >= 3 && degenCount >= 80);
+
+            // 1. Pricing: DSE normally, or exact Bland's rule on persistent unperturbed degeneracy
             int leaveRow = -1;
             double bestScore = 0.0;
+            int bestBlandCol = Integer.MAX_VALUE;
             double leaveInfeas = 0.0;
             double leaveDelta = 0.0;
 
@@ -826,13 +862,22 @@ public final class DualSimplexSolver {
                     delta = -1.0;
                 }
                 if (infeas > 0.0) {
-                    double w = Math.max(1e-6, dseWeight[i]);
-                    double score = (infeas * infeas) / w;
-                    if (score > bestScore) {
-                        bestScore = score;
-                        leaveRow = i;
-                        leaveInfeas = infeas;
-                        leaveDelta = delta;
+                    if (useBland) {
+                        if (col < bestBlandCol) {
+                            bestBlandCol = col;
+                            leaveRow = i;
+                            leaveInfeas = infeas;
+                            leaveDelta = delta;
+                        }
+                    } else {
+                        double w = Math.max(1e-6, dseWeight[i]);
+                        double score = (infeas * infeas) / w;
+                        if (score > bestScore) {
+                            bestScore = score;
+                            leaveRow = i;
+                            leaveInfeas = infeas;
+                            leaveDelta = delta;
+                        }
                     }
                 }
             }
@@ -931,60 +976,77 @@ public final class DualSimplexSolver {
                     return LpStatus.INFEASIBLE;
                 }
 
-                // 4. BFRT + Harris two-pass selection
+                // 4. BFRT + Harris two-pass selection (or Bland's rule on persistent degeneracy)
                 sortCandidatesByRatio(candCount);
 
                 double remainingInfeas = leaveInfeas;
                 numFlips = 0;
                 double thetaStop = candRatio[candOrder[0]];
+                int enterIdx;
 
-                for (int k = 0; k < candCount; k++) {
-                    int idx = candOrder[k];
-                    int col = candCol[idx];
-                    thetaStop = candRatio[idx];
-
-                    boolean canFlip = varStatus[col] != BasisSnapshot.FREE
-                            && !Double.isInfinite(lb[col])
-                            && !Double.isInfinite(ub[col])
-                            && numFlips < 20;
-                    if (canFlip) {
-                        double range = ub[col] - lb[col];
-                        double slopeReduction = candAbsAlpha[idx] * range;
-                        if (remainingInfeas - slopeReduction > pTol) {
-                            remainingInfeas -= slopeReduction;
-                            numFlips++;
-                            continue;
+                if (useBland) {
+                    enterIdx = candOrder[0];
+                    int minCol = candCol[enterIdx];
+                    for (int k = 1; k < candCount; k++) {
+                        int idx = candOrder[k];
+                        if (candRatio[idx] <= thetaStop + 1e-12) {
+                            if (candCol[idx] < minCol) {
+                                minCol = candCol[idx];
+                                enterIdx = idx;
+                            }
+                        } else {
+                            break;
                         }
                     }
-                    break;
-                }
+                } else {
+                    for (int k = 0; k < candCount; k++) {
+                        int idx = candOrder[k];
+                        int col = candCol[idx];
+                        thetaStop = candRatio[idx];
 
-                if (numFlips >= candCount) {
-                    if (lu.getEtaCount() > 0) {
-                        refactorizeAndComputeState();
-                        candCount = -1; // signal outer continue
+                        boolean canFlip = varStatus[col] != BasisSnapshot.FREE
+                                && !Double.isInfinite(lb[col])
+                                && !Double.isInfinite(ub[col])
+                                && numFlips < 20;
+                        if (canFlip) {
+                            double range = ub[col] - lb[col];
+                            double slopeReduction = candAbsAlpha[idx] * range;
+                            if (remainingInfeas - slopeReduction > pTol) {
+                                remainingInfeas -= slopeReduction;
+                                numFlips++;
+                                continue;
+                            }
+                        }
                         break;
                     }
-                    iterOut[0] = iter;
-                    return LpStatus.INFEASIBLE;
-                }
 
-                // Harris Pass 2 among remaining candidates (k >= numFlips) within relaxed threshold
-                int enterIdx = candOrder[numFlips];
-                double bestAbsAlpha = candAbsAlpha[enterIdx];
-                for (int k = numFlips + 1; k < candCount; k++) {
-                    int idx = candOrder[k];
-                    int col = candCol[idx];
-                    double dAbs = (varStatus[col] == BasisSnapshot.FREE) ? 0.0
-                            : (varStatus[col] == BasisSnapshot.AT_LOWER ? dj[col] : -dj[col]);
-                    double relaxedRatio = Math.max(0.0, dAbs - dTol) / candAbsAlpha[idx];
-                    if (relaxedRatio <= thetaStop + 1e-12) {
-                        if (candAbsAlpha[idx] > bestAbsAlpha) {
-                            bestAbsAlpha = candAbsAlpha[idx];
-                            enterIdx = idx;
+                    if (numFlips >= candCount) {
+                        if (lu.getEtaCount() > 0) {
+                            refactorizeAndComputeState();
+                            candCount = -1; // signal outer continue
+                            break;
                         }
-                    } else if (candRatio[idx] > thetaStop + dTol / pivTol) {
-                        break;
+                        iterOut[0] = iter;
+                        return LpStatus.INFEASIBLE;
+                    }
+
+                    // Harris Pass 2 among remaining candidates (k >= numFlips) within relaxed threshold
+                    enterIdx = candOrder[numFlips];
+                    double bestAbsAlpha = candAbsAlpha[enterIdx];
+                    for (int k = numFlips + 1; k < candCount; k++) {
+                        int idx = candOrder[k];
+                        int col = candCol[idx];
+                        double dAbs = (varStatus[col] == BasisSnapshot.FREE) ? 0.0
+                                : (varStatus[col] == BasisSnapshot.AT_LOWER ? dj[col] : -dj[col]);
+                        double relaxedRatio = Math.max(0.0, dAbs - dTol) / candAbsAlpha[idx];
+                        if (relaxedRatio <= thetaStop + 1e-12) {
+                            if (candAbsAlpha[idx] > bestAbsAlpha) {
+                                bestAbsAlpha = candAbsAlpha[idx];
+                                enterIdx = idx;
+                            }
+                        } else if (candRatio[idx] > thetaStop + dTol / pivTol) {
+                            break;
+                        }
                     }
                 }
 
@@ -1121,12 +1183,23 @@ public final class DualSimplexSolver {
             // Update LU with eta
             lu.update(leaveRow, ftranWork, pivotFtran);
 
-            // Track degeneracy and apply cost perturbation if stalled
-            if (theta <= 1e-13 && numFlips == 0) {
+            // Track degeneracy (any zero dual step theta <= 1e-13, including BFRT zero-step flips)
+            if (theta <= 1e-13) {
                 degenCount++;
-                if (!disablePerturbation && !perturbed && degenCount >= 25) {
-                    applyCostPerturbation();
-                    degenCount = 0;
+                if (!disablePerturbation) {
+                    if (perturbLevel == 0 && degenCount >= 25) {
+                        applyCostPerturbation(1e-7, 1);
+                        perturbLevel = 1;
+                        degenCount = 0;
+                    } else if (perturbLevel == 1 && degenCount >= 60) {
+                        applyCostPerturbation(1e-6, 2);
+                        perturbLevel = 2;
+                        degenCount = 0;
+                    } else if (perturbLevel == 2 && degenCount >= 100) {
+                        applyCostPerturbation(1e-5, 3);
+                        perturbLevel = 3;
+                        degenCount = 0;
+                    }
                 }
             } else {
                 degenCount = 0;
@@ -1142,15 +1215,17 @@ public final class DualSimplexSolver {
         return LpStatus.ITERATION_LIMIT;
     }
 
-    private void applyCostPerturbation() {
+    private void applyCostPerturbation(double baseScale, int seed) {
         perturbed = true;
         for (int j = 0; j < totalCols; j++) {
             byte st = varStatus[j];
             if (st == BasisSnapshot.BASIC || st == BasisSnapshot.FIXED || st == BasisSnapshot.FREE) {
                 continue;
             }
-            //Deterministic small perturbation pushing reduced cost slightly deeper into feasibility
-            double mag = 1e-7 * (1.0 + Math.abs(origCost[j])) * (1.0 + 0.001 * ((j * 17) % 100));
+            // Deterministic low-collision pseudo-random perturbation pushing reduced cost deeper into feasibility
+            int h = ((j + 1) * 0x9E3779B1 + seed * 0x3C6EF372) & 0xFFFF;
+            double jitter = 0.5 + (h / 65535.0);
+            double mag = baseScale * (1.0 + Math.abs(cost[j])) * jitter;
             if (st == BasisSnapshot.AT_LOWER) {
                 cost[j] += mag;
                 dj[j] += mag;

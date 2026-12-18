@@ -80,9 +80,11 @@ public final class BranchAndCutSolver {
 
     private SolveOutcome solveInternal() {
         // 1. Solve root LP on original model to populate getRelaxedSolution() and test trivial integrality
+        // Cap the direct unpresolved LP attempt so a poorly conditioned unpresolved LP never stalls before presolve
+        int origDirectIterCap = Math.min(config.maxLpIterations, Math.max(25_000, 10 * originalModel.numRows));
         DualSimplexSolver origSolver = new DualSimplexSolver(originalModel, config);
         long tLp = System.nanoTime();
-        DualSimplexSolver.LpResult origRoot = origSolver.solveInitial(config.maxLpIterations);
+        DualSimplexSolver.LpResult origRoot = origSolver.solveInitial(origDirectIterCap);
         stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
         stats.lpSolves.incrementAndGet();
         stats.simplexIterations.addAndGet(origRoot.iterations);
@@ -93,7 +95,8 @@ public final class BranchAndCutSolver {
         if (origRoot.status == DualSimplexSolver.LpStatus.UNBOUNDED) {
             return new SolveOutcome(SolutionType.ILLIMITATUM, null, null, stats);
         }
-        if (origRoot.status == DualSimplexSolver.LpStatus.ITERATION_LIMIT) {
+        if (origRoot.status == DualSimplexSolver.LpStatus.ITERATION_LIMIT
+                && origDirectIterCap == config.maxLpIterations) {
             return new SolveOutcome(SolutionType.MAX_ITERATIUM, null, null, stats);
         }
         if (origRoot.status != DualSimplexSolver.LpStatus.OPTIMAL || origRoot.primalValues == null) {
@@ -104,7 +107,8 @@ public final class BranchAndCutSolver {
             if (origRoot.status == DualSimplexSolver.LpStatus.UNBOUNDED) {
                 return new SolveOutcome(SolutionType.ILLIMITATUM, null, null, stats);
             }
-            if (origRoot.status == DualSimplexSolver.LpStatus.ITERATION_LIMIT) {
+            if (origRoot.status == DualSimplexSolver.LpStatus.ITERATION_LIMIT
+                    && origDirectIterCap == config.maxLpIterations) {
                 return new SolveOutcome(SolutionType.MAX_ITERATIUM, null, null, stats);
             }
         }
@@ -550,21 +554,23 @@ public final class BranchAndCutSolver {
                         currentBounds = propagator.getResultBounds();
                     }
 
+                    int warmIterCap = Math.min(config.maxLpIterations, Math.max(5_000, 10 * solver.getNumRows()));
                     long tLp = System.nanoTime();
                     DualSimplexSolver.LpResult res = solver.warmStartSolve(
-                            current.basis, workLb, workUb, config.maxLpIterations, hotLuAvailable);
+                            current.basis, workLb, workUb, warmIterCap, hotLuAvailable);
                     stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
                     stats.lpSolves.incrementAndGet();
                     stats.simplexIterations.addAndGet(res.iterations);
                     stats.nodesExplored.incrementAndGet();
                     localNodeCount++;
 
-                    // Retry once from a clean all-logical basis if warm-start encountered numerical trouble
+                    // Retry once from a clean all-logical basis if warm-start hit numerical trouble or Bland stall
                     if (res.status != DualSimplexSolver.LpStatus.OPTIMAL
                             && res.status != DualSimplexSolver.LpStatus.INFEASIBLE
                             && (current.basis != null || hotLuAvailable)) {
+                        int coldIterCap = Math.min(config.maxLpIterations, Math.max(10_000, 20 * solver.getNumRows()));
                         tLp = System.nanoTime();
-                        res = solver.warmStartSolve(null, workLb, workUb, config.maxLpIterations, false);
+                        res = solver.warmStartSolve(null, workLb, workUb, coldIterCap, false);
                         stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
                         stats.lpSolves.incrementAndGet();
                         stats.simplexIterations.addAndGet(res.iterations);

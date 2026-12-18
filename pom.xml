@@ -4,7 +4,7 @@
 	<modelVersion>4.0.0</modelVersion>
 	<groupId>org.ssclab</groupId> 
 	<artifactId>SSC-LP</artifactId> 
-	<version>5.1.1</version>
+	<version>5.1.2</version>
 	<name>SSC LP Solver</name>
 	<description>Library for linear programming</description>
 	<url>https://www.ssclab.org/</url>
@@ -175,6 +175,7 @@
            
 		
 		<!--	
+		
 		 	
 			<plugin>
 				<groupId>org.sonatype.central</groupId>
@@ -188,8 +189,8 @@
 				</configuration>
 			</plugin>
 			
-				
--->
+			-->	
+
 		
 		</plugins>
 	</build>
