@@ -451,9 +451,11 @@ public final class DualSimplexSolver {
         System.arraycopy(ub, 0, sbSavedUb, 0, n);
         boolean wasHot = hasHotLU;
 
-        // Apply probe bound
+        // Apply probe bound (sync savedNodeLb/Ub too so Phase 1 restore preserves probe bounds)
         lb[varIdx] = newLb;
         ub[varIdx] = newUb;
+        savedNodeLb[varIdx] = newLb;
+        savedNodeUb[varIdx] = newUb;
         if (varStatus[varIdx] != BasisSnapshot.BASIC) {
             if (!Double.isInfinite(newLb) && !Double.isInfinite(newUb) && Math.abs(newUb - newLb) <= config.zeroTol) {
                 varStatus[varIdx] = BasisSnapshot.FIXED;
@@ -514,7 +516,7 @@ public final class DualSimplexSolver {
      */
     public void extractTableauRow(int basicRowPos, double[] alphaOut) {
         if (!hasHotLU) {
-            refactorizeAndComputeState();
+            refactorizeAndComputeState(true);
         }
         Arrays.fill(rhoWork, 0, m, 0.0);
         rhoWork[basicRowPos] = 1.0;
@@ -545,7 +547,9 @@ public final class DualSimplexSolver {
         perturbed = false;
 
         if (needRefactor || !hasHotLU) {
-            refactorizeAndComputeState();
+            if (!refactorizeAndComputeState(true)) {
+                return new LpResult(LpStatus.NUMERICAL_ERROR, Double.NaN, null, null, 0);
+            }
         } else {
             computeDualsAndReducedCosts();
             computeBasicValues();
@@ -600,7 +604,9 @@ public final class DualSimplexSolver {
             // Remove cost perturbation and clean up any reduced-cost infeasibility
             perturbed = false;
             System.arraycopy(origCost, 0, cost, 0, totalCols);
-            refactorizeAndComputeState();
+            if (!refactorizeAndComputeState(false)) {
+                return new LpResult(LpStatus.NUMERICAL_ERROR, Double.NaN, null, null, totalIter);
+            }
             boolean stillDualInfeas = enforceDualFeasibilityByFlipping();
             if (stillDualInfeas) {
                 // Re-run short Phase 1 + Phase 2 without perturbation
@@ -646,8 +652,30 @@ public final class DualSimplexSolver {
         for (int j = 0; j < n; j++) {
             obj += origCost[j] * x[j];
         }
-        // Refresh exact dual multipliers pi and reduced costs dj from final LU basis
+        // Refresh exact dual multipliers pi and reduced costs dj from final LU basis and verify soundness
+        if (lu.isSingular()) {
+            return new LpResult(LpStatus.NUMERICAL_ERROR, Double.NaN, null, null, totalIter);
+        }
         computeDualsAndReducedCosts();
+        double maxPi = 0.0;
+        for (int i = 0; i < m; i++) {
+            double ap = Math.abs(pi[i]);
+            if (ap > maxPi) {
+                maxPi = ap;
+            }
+        }
+        for (int j = 0; j < totalCols; j++) {
+            byte st = varStatus[j];
+            if (st == BasisSnapshot.BASIC || st == BasisSnapshot.FIXED) {
+                continue;
+            }
+            double dCheckTol = 1e-4 * (1.0 + Math.abs(origCost[j])) + 1e-10 * maxPi;
+            if ((st == BasisSnapshot.AT_LOWER && dj[j] < -dCheckTol)
+                    || (st == BasisSnapshot.AT_UPPER && dj[j] > dCheckTol)
+                    || (st == BasisSnapshot.FREE && Math.abs(dj[j]) > dCheckTol)) {
+                return new LpResult(LpStatus.NUMERICAL_ERROR, Double.NaN, null, null, totalIter);
+            }
+        }
         double[] dualVals = (model.numRows > 0) ? Arrays.copyOf(pi, model.numRows) : new double[0];
         double[] redCosts = Arrays.copyOf(dj, n);
         return new LpResult(LpStatus.OPTIMAL, obj, x, captureBasis(), totalIter, dualVals, redCosts);
@@ -747,7 +775,13 @@ public final class DualSimplexSolver {
             // Remove temporary Phase 1 perturbation and verify exact Phase 1 optimality
             System.arraycopy(savedCost, 0, cost, 0, totalCols);
             this.perturbed = false;
-            refactorizeAndComputeState();
+            if (!refactorizeAndComputeState(false)) {
+                System.arraycopy(savedCost, 0, cost, 0, totalCols);
+                this.perturbed = wasPerturbed;
+                System.arraycopy(trueLb, 0, lb, 0, totalCols);
+                System.arraycopy(trueUb, 0, ub, 0, totalCols);
+                return LpStatus.NUMERICAL_ERROR;
+            }
             for (int j = 0; j < totalCols; j++) {
                 byte st = varStatus[j];
                 if (st == BasisSnapshot.BASIC || st == BasisSnapshot.FIXED) {
@@ -820,7 +854,11 @@ public final class DualSimplexSolver {
         double[] savedC = Arrays.copyOf(cost, totalCols);
         Arrays.fill(cost, 0, totalCols, 0.0);
         initAllLogicalBasis();
-        refactorizeAndComputeState();
+        if (!refactorizeAndComputeState(true)) {
+            System.arraycopy(savedC, 0, cost, 0, totalCols);
+            hasHotLU = false;
+            return LpStatus.NUMERICAL_ERROR;
+        }
         int[] iterOut = new int[1];
         LpStatus st = runDualLoop(maxIter, true, iterOut);
         System.arraycopy(savedC, 0, cost, 0, totalCols);
@@ -885,7 +923,10 @@ public final class DualSimplexSolver {
             if (leaveRow < 0) {
                 // Optimal under current LU/etas: refactorize and verify true residuals!
                 if (lu.getEtaCount() > 0) {
-                    refactorizeAndComputeState();
+                    if (!refactorizeAndComputeState(false)) {
+                        iterOut[0] = iter;
+                        return LpStatus.NUMERICAL_ERROR;
+                    }
                     boolean recheckInfeas = false;
                     for (int i = 0; i < m; i++) {
                         int col = basis[i];
@@ -968,11 +1009,17 @@ public final class DualSimplexSolver {
                 if (candCount == 0) {
                     // Retry after fresh refactorization before declaring infeasibility
                     if (lu.getEtaCount() > 0) {
-                        refactorizeAndComputeState();
+                        if (!refactorizeAndComputeState(false)) {
+                            iterOut[0] = iter;
+                            return LpStatus.NUMERICAL_ERROR;
+                        }
                         candCount = -1; // signal outer continue
                         break;
                     }
                     iterOut[0] = iter;
+                    if (lu.isSingular() || ghostRejections > 0 || hasTinyEligiblePivot(leaveDelta, pTol, pivTol)) {
+                        return LpStatus.NUMERICAL_ERROR;
+                    }
                     return LpStatus.INFEASIBLE;
                 }
 
@@ -1022,11 +1069,17 @@ public final class DualSimplexSolver {
 
                     if (numFlips >= candCount) {
                         if (lu.getEtaCount() > 0) {
-                            refactorizeAndComputeState();
+                            if (!refactorizeAndComputeState(false)) {
+                                iterOut[0] = iter;
+                                return LpStatus.NUMERICAL_ERROR;
+                            }
                             candCount = -1; // signal outer continue
                             break;
                         }
                         iterOut[0] = iter;
+                        if (lu.isSingular() || ghostRejections > 0 || hasTinyEligiblePivot(leaveDelta, pTol, pivTol)) {
+                            return LpStatus.NUMERICAL_ERROR;
+                        }
                         return LpStatus.INFEASIBLE;
                     }
 
@@ -1066,7 +1119,10 @@ public final class DualSimplexSolver {
                         || (varStatus[enterCol] == BasisSnapshot.FREE && Math.abs(sFtran) < pivTol);
                 if (ftranIneligible || Math.abs(pivotFtran - pivotAlpha) > pivTolRel) {
                     if (lu.getEtaCount() > 0) {
-                        refactorizeAndComputeState();
+                        if (!refactorizeAndComputeState(false)) {
+                            iterOut[0] = iter;
+                            return LpStatus.NUMERICAL_ERROR;
+                        }
                         candCount = -1; // signal outer continue
                         break;
                     }
@@ -1207,7 +1263,10 @@ public final class DualSimplexSolver {
 
             iter++;
             if (lu.needsRefactor()) {
-                refactorizeAndComputeState();
+                if (!refactorizeAndComputeState(false)) {
+                    iterOut[0] = iter;
+                    return LpStatus.NUMERICAL_ERROR;
+                }
             }
         }
 
@@ -1292,13 +1351,77 @@ public final class DualSimplexSolver {
         }
     }
 
-    private void refactorizeAndComputeState() {
+    /**
+     * Checks whether any eligible nonbasic variable was skipped solely because its pivot
+     * fell just below pivTol (1e-9) yet stays well above IEEE cancellation noise, in which case
+     * declaring INFEASIBLE is unsafe and NUMERICAL_ERROR should trigger a clean retry/fallback.
+     */
+    private boolean hasTinyEligiblePivot(double leaveDelta, double pTol, double pivTol) {
+        double maxAlpha = 0.0;
+        for (int j = 0; j < totalCols; j++) {
+            double aa = Math.abs(alphaWork[j]);
+            if (aa > maxAlpha) {
+                maxAlpha = aa;
+            }
+        }
+        double noiseFloor = Math.max(1e-12, 1e-12 * maxAlpha);
+        if (noiseFloor >= pivTol) {
+            return false;
+        }
+        for (int j = 0; j < totalCols; j++) {
+            byte st = varStatus[j];
+            if (st == BasisSnapshot.BASIC || st == BasisSnapshot.FIXED) {
+                continue;
+            }
+            double s = leaveDelta * alphaWork[j];
+            double absS = 0.0;
+            if (st == BasisSnapshot.AT_LOWER && s < -noiseFloor && s >= -pivTol) {
+                absS = -s;
+            } else if (st == BasisSnapshot.AT_UPPER && s > noiseFloor && s <= pivTol) {
+                absS = s;
+            } else if (st == BasisSnapshot.FREE && Math.abs(s) > noiseFloor && Math.abs(s) <= pivTol) {
+                return true;
+            }
+            if (absS > 0.0) {
+                if (Double.isInfinite(lb[j]) || Double.isInfinite(ub[j])) {
+                    return true;
+                }
+                if (absS * (ub[j] - lb[j]) > pTol) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Refactorizes the current basis and refreshes duals/primals.
+     * When allowRepair is false (mid-Dual-Simplex loop), a singular basis is never silently
+     * patched (which would break dual feasibility or yield corrupted LU solves); instead
+     * returns false so the caller aborts with NUMERICAL_ERROR for a clean cold-start/fallback.
+     */
+    private boolean refactorizeAndComputeState(boolean allowRepair) {
         boolean ok = lu.factorize(matrix, basis, m);
         if (!ok) {
+            if (!allowRepair) {
+                hasHotLU = false;
+                return false;
+            }
             repairSingularBasis();
-            lu.factorize(matrix, basis, m);
+            ok = lu.factorize(matrix, basis, m);
+            if (!ok) {
+                initAllLogicalBasis();
+                ok = lu.factorize(matrix, basis, m);
+                if (!ok) {
+                    hasHotLU = false;
+                    return false;
+                }
+            }
         }
         hasHotLU = !lu.isSingular();
+        if (!hasHotLU) {
+            return false;
+        }
         computeDualsAndReducedCosts();
         computeBasicValues();
         for (int i = 0; i < m; i++) {
@@ -1306,6 +1429,7 @@ public final class DualSimplexSolver {
                 dseWeight[i] = 1.0;
             }
         }
+        return true;
     }
 
     private void repairSingularBasis() {

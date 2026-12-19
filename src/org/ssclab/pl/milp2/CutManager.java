@@ -940,6 +940,21 @@ public final class CutManager {
             return;
         }
 
+        // Minimalize cover by dropping redundant elements with largest xLp last -> smallest z* first
+        for (int t = cover.size() - 1; t >= 0 && cover.size() > 1; t--) {
+            int k = cover.get(t);
+            int j = cols[k];
+            double mj = (rowSign * vals[k]) * vubMap.get(j).coeff;
+            if (mSum - mj > adjRhs + 1e-6) {
+                cover.remove(t);
+                mSum -= mj;
+            }
+        }
+        lambda = mSum - adjRhs;
+        if (lambda <= 1e-6) {
+            return;
+        }
+
         // Valid generalized flow cover cut:
         // sum_{j in C+} (a_j y_j + max(0, m_j - lambda)*(1 - z_j)) + sum_{k in N-} a_k y_k <= adjRhs
         int nzCount = 0;
