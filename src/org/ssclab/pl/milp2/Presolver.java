@@ -237,7 +237,7 @@ public final class Presolver {
         int fixedCount = 0;
         int tightenCount = 0;
 
-        for (int pass = 0; pass < 6; pass++) {
+        for (int pass = 0; pass < 10; pass++) {
             boolean progress = false;
 
             // 1. Integrality & Semicontinuous bound tightening + fixed variable check
@@ -278,6 +278,9 @@ public final class Presolver {
                             tightenCount++;
                             progress = true;
                         }
+                    }
+                    if (varType[j] == MipModel.VAR_INTEGER && lb[j] >= -1e-9 && ub[j] <= 1.0 + 1e-9) {
+                        varType[j] = MipModel.VAR_BINARY;
                     }
                 }
                 if (lb[j] > ub[j] + pTol) {
@@ -518,11 +521,12 @@ public final class Presolver {
                     }
                 }
 
-                // Binary coefficient tightening on pure <= rows
-                if (Double.isInfinite(rLhs[i]) && !Double.isInfinite(rRhs[i]) && infMax == 0 && maxAct > rRhs[i] + 1e-9) {
+                // Binary coefficient tightening (Savelsbergh) on pure <= rows (both a > 0 and Big-M a < 0)
+                if (Double.isInfinite(rLhs[i]) && !Double.isInfinite(rRhs[i])
+                        && infMax == 0 && maxAct > rRhs[i] + 1e-9 && Math.abs(maxAct) < 1e12) {
                     for (int k = 0; k < newLen; k++) {
                         int j = cols[k];
-                        if (varType[j] != MipModel.VAR_BINARY || lb[j] != 0.0 || ub[j] != 1.0) {
+                        if (varType[j] != MipModel.VAR_BINARY || isSemi[j] || lb[j] != 0.0 || ub[j] != 1.0) {
                             continue;
                         }
                         double a = vals[k];
@@ -532,7 +536,47 @@ public final class Presolver {
                             vals[k] = newA;
                             rRhs[i] = newRhs;
                             maxAct = newRhs + newA;
+                            tightenCount++;
                             progress = true;
+                        } else if (a < -1e-9 && maxAct + a < rRhs[i] - 1e-7) {
+                            // Big-M tightening (e.g. x - M*y <= rhs): when y=1, LHS <= maxAct + a < rhs
+                            double safeMax = maxAct + 1e-9 * (1.0 + Math.abs(maxAct));
+                            double newA = rRhs[i] - safeMax;
+                            if (newA < -1e-9 && newA > a + 1e-7) {
+                                vals[k] = newA;
+                                tightenCount++;
+                                progress = true;
+                            }
+                        }
+                    }
+                }
+
+                // Binary coefficient tightening (Savelsbergh) on pure >= rows (both a < 0 and Big-M a > 0)
+                if (Double.isInfinite(rRhs[i]) && !Double.isInfinite(rLhs[i])
+                        && infMin == 0 && minAct < rLhs[i] - 1e-9 && Math.abs(minAct) < 1e12) {
+                    for (int k = 0; k < newLen; k++) {
+                        int j = cols[k];
+                        if (varType[j] != MipModel.VAR_BINARY || isSemi[j] || lb[j] != 0.0 || ub[j] != 1.0) {
+                            continue;
+                        }
+                        double a = vals[k];
+                        if (a < -1e-9 && minAct - a > rLhs[i] + 1e-7) {
+                            double newA = minAct - rLhs[i];
+                            double newLhs = minAct - a;
+                            vals[k] = newA;
+                            rLhs[i] = newLhs;
+                            minAct = newLhs + newA;
+                            tightenCount++;
+                            progress = true;
+                        } else if (a > 1e-9 && minAct + a > rLhs[i] + 1e-7) {
+                            // Big-M tightening (e.g. M*y - x >= lhs): when y=1, LHS >= minAct + a > lhs
+                            double safeMin = minAct - 1e-9 * (1.0 + Math.abs(minAct));
+                            double newA = rLhs[i] - safeMin;
+                            if (newA > 1e-9 && newA < a - 1e-7) {
+                                vals[k] = newA;
+                                tightenCount++;
+                                progress = true;
+                            }
                         }
                     }
                 }
