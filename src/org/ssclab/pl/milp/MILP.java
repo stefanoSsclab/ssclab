@@ -52,7 +52,7 @@ public final class MILP {
     private final PLProblem originalProblem;
     private SolutionType typeSolution;
     private final Epsilons epsilons = new Epsilons();
-    private int numMaxSimplex = 10_000_000;
+    private int numMaxSimplex = 1_000_000_000;
     private int numMaxIteration = 10_000_000;
     private boolean isJustTakeFeasibleSolution;
     private MILPThreadsNumber threadNumber = MILPThreadsNumber.AUTO;

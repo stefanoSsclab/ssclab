@@ -51,7 +51,7 @@ public final class LP {
     private final Epsilons epsilons = new Epsilons();
     private final Meta meta = new Meta();
 
-    private long numMaxIteration = 100_000_000L;
+    private long numMaxIteration = 20_000_000L;
     private boolean isJustTakeFeasibleSolution = false;
     private SolutionType typeSolution;
     private Solution solutionPl;
