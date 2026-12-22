@@ -1017,7 +1017,7 @@ public final class DualSimplexSolver {
                         break;
                     }
                     iterOut[0] = iter;
-                    if (lu.isSingular() || ghostRejections > 0 || hasTinyEligiblePivot(leaveDelta, pTol, pivTol)) {
+                    if (lu.isSingular() || ghostRejections > 0) {
                         return LpStatus.NUMERICAL_ERROR;
                     }
                     return LpStatus.INFEASIBLE;
@@ -1077,7 +1077,7 @@ public final class DualSimplexSolver {
                             break;
                         }
                         iterOut[0] = iter;
-                        if (lu.isSingular() || ghostRejections > 0 || hasTinyEligiblePivot(leaveDelta, pTol, pivTol)) {
+                        if (lu.isSingular() || ghostRejections > 0) {
                             return LpStatus.NUMERICAL_ERROR;
                         }
                         return LpStatus.INFEASIBLE;
@@ -1349,49 +1349,6 @@ public final class DualSimplexSolver {
         while (j < end) {
             candOrder[k++] = tmpSortOrder[j++];
         }
-    }
-
-    /**
-     * Checks whether any eligible nonbasic variable was skipped solely because its pivot
-     * fell just below pivTol (1e-9) yet stays well above IEEE cancellation noise, in which case
-     * declaring INFEASIBLE is unsafe and NUMERICAL_ERROR should trigger a clean retry/fallback.
-     */
-    private boolean hasTinyEligiblePivot(double leaveDelta, double pTol, double pivTol) {
-        double maxAlpha = 0.0;
-        for (int j = 0; j < totalCols; j++) {
-            double aa = Math.abs(alphaWork[j]);
-            if (aa > maxAlpha) {
-                maxAlpha = aa;
-            }
-        }
-        double noiseFloor = Math.max(1e-12, 1e-12 * maxAlpha);
-        if (noiseFloor >= pivTol) {
-            return false;
-        }
-        for (int j = 0; j < totalCols; j++) {
-            byte st = varStatus[j];
-            if (st == BasisSnapshot.BASIC || st == BasisSnapshot.FIXED) {
-                continue;
-            }
-            double s = leaveDelta * alphaWork[j];
-            double absS = 0.0;
-            if (st == BasisSnapshot.AT_LOWER && s < -noiseFloor && s >= -pivTol) {
-                absS = -s;
-            } else if (st == BasisSnapshot.AT_UPPER && s > noiseFloor && s <= pivTol) {
-                absS = s;
-            } else if (st == BasisSnapshot.FREE && Math.abs(s) > noiseFloor && Math.abs(s) <= pivTol) {
-                return true;
-            }
-            if (absS > 0.0) {
-                if (Double.isInfinite(lb[j]) || Double.isInfinite(ub[j])) {
-                    return true;
-                }
-                if (absS * (ub[j] - lb[j]) > pTol) {
-                    return true;
-                }
-            }
-        }
-        return false;
     }
 
     /**
