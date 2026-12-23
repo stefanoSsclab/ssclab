@@ -276,6 +276,10 @@ public final class BranchingStrategy {
                 if (upRes.status == DualSimplexSolver.LpStatus.OPTIMAL) {
                     pseudoCosts.record(j, true, fUp, degUp);
                 }
+                if (downRes.status != DualSimplexSolver.LpStatus.OPTIMAL || fDown <= 1e-6
+                        || upRes.status != DualSimplexSolver.LpStatus.OPTIMAL || fUp <= 1e-6) {
+                    pseudoCosts.recordStrongBranchAttempt(j);
+                }
 
                 double score = Math.max(degDown, 1e-6) * Math.max(degUp, 1e-6);
                 if (score > bestScore) {

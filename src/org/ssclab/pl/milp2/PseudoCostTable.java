@@ -10,6 +10,7 @@ public final class PseudoCostTable {
     private final double[] upSum;
     private final int[] downCount;
     private final int[] upCount;
+    private final int[] sbProbes;
 
     private double globalDownSum;
     private double globalUpSum;
@@ -22,6 +23,7 @@ public final class PseudoCostTable {
         this.upSum = new double[numVars];
         this.downCount = new int[numVars];
         this.upCount = new int[numVars];
+        this.sbProbes = new int[numVars];
     }
 
     public synchronized void record(int varIdx, boolean isUp, double frac, double degradation) {
@@ -43,8 +45,15 @@ public final class PseudoCostTable {
         }
     }
 
+    public synchronized void recordStrongBranchAttempt(int varIdx) {
+        if (varIdx >= 0 && varIdx < numVars) {
+            sbProbes[varIdx]++;
+        }
+    }
+
     public synchronized boolean isReliable(int varIdx, int reliabilityThreshold) {
-        return downCount[varIdx] >= reliabilityThreshold && upCount[varIdx] >= reliabilityThreshold;
+        return (downCount[varIdx] >= reliabilityThreshold && upCount[varIdx] >= reliabilityThreshold)
+                || sbProbes[varIdx] >= 2 * reliabilityThreshold;
     }
 
     public synchronized double score(int varIdx, double fracDown, double absCj) {
@@ -65,6 +74,7 @@ public final class PseudoCostTable {
         double gDownAvg = (globalDownCount > 0) ? (globalDownSum / globalDownCount) : -1.0;
         double gUpAvg = (globalUpCount > 0) ? (globalUpSum / globalUpCount) : -1.0;
 
+        final int sbCap = 2 * reliabilityThreshold;
         for (int i = 0; i < count; i++) {
             int j = vars[i];
             double v = xLp[j];
@@ -88,7 +98,8 @@ public final class PseudoCostTable {
             outScores[j] = Double.isNaN(s) ? 0.0 : s;
             outDownDeg[j] = (downCount[j] > 0 ? (downSum[j] / downCount[j]) : (gDownAvg >= 0.0 ? gDownAvg : 1e-3)) * fDown;
             outUpDeg[j] = (upCount[j] > 0 ? (upSum[j] / upCount[j]) : (gUpAvg >= 0.0 ? gUpAvg : 1e-3)) * fUp;
-            boolean rel = downCount[j] >= reliabilityThreshold && upCount[j] >= reliabilityThreshold;
+            boolean rel = (downCount[j] >= reliabilityThreshold && upCount[j] >= reliabilityThreshold)
+                    || sbProbes[j] >= sbCap;
             outReliable[j] = rel;
             if (!rel) {
                 anyUnreliable = true;
