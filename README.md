@@ -22,13 +22,13 @@
 <dependency>
     <groupId>org.ssclab</groupId>
     <artifactId>SSC-LP</artifactId>
-    <version>5.1.5</version>
+    <version>5.2.0</version>
 </dependency>
 ```
 
 ### Gradle
 ```groovy
-implementation 'org.ssclab:SSC-LP:5.1.5'
+implementation 'org.ssclab:SSC-LP:5.2.0'
 ```
 
 ---
