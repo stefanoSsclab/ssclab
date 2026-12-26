@@ -43,6 +43,7 @@ public final class BranchAndCutSolver {
     private final SolverStats stats;
 
     private MipModel treeModel;
+    private MipModel presolvedModelRef;
     private int[][] propColRows;
     private Presolver.PostsolveMap postMap;
     private Presolver.ConflictGraph conflictGraph;
@@ -50,15 +51,22 @@ public final class BranchAndCutSolver {
     private PseudoCostTable pseudoCosts;
     private NodeQueue queue;
     private boolean pureIntegerObjective;
+    private int singleObjVar = -1;
+    private double singleObjCoeff = 0.0;
 
     private double[] relaxedValues;
     private volatile double[] incumbentValues;
-    private double incumbentInternalObj = Double.POSITIVE_INFINITY;
+    private volatile double incumbentInternalObj = Double.POSITIVE_INFINITY;
     private volatile double globalCutoff = Double.POSITIVE_INFINITY;
     private final AtomicBoolean hitMaxSimplex = new AtomicBoolean(false);
     private final AtomicBoolean workerError = new AtomicBoolean(false);
     private final AtomicReference<Throwable> workerFailure = new AtomicReference<>(null);
     private final AtomicBoolean rinsRunning = new AtomicBoolean(false);
+    private final AtomicBoolean cutoffRecutRunning = new AtomicBoolean(false);
+    private final AtomicLong cutoffRecutCount = new AtomicLong(0L);
+    private final AtomicBoolean provedOptimalByCutoffRecut = new AtomicBoolean(false);
+    private double[] savedRootLb;
+    private double[] savedRootUb;
     private final AtomicLong nextRinsNode = new AtomicLong(250L);
     private final AtomicLong incumbentVersion = new AtomicLong(0L);
     private StrategyProfile resolvedProfile = StrategyProfile.BALANCED;
@@ -148,10 +156,28 @@ public final class BranchAndCutSolver {
         }
 
         MipModel pModel = pres.presolvedModel;
+        this.presolvedModelRef = pModel;
         this.postMap = pres.postsolveMap;
         this.conflictGraph = pres.conflictGraph;
         this.vubMap = pres.vubMap;
         this.pureIntegerObjective = pModel.hasPureIntegerObjective();
+        this.singleObjVar = -1;
+        this.singleObjCoeff = 0.0;
+        {
+            int nzObjCnt = 0;
+            int lastNz = -1;
+            for (int j = 0; j < pModel.numVars; j++) {
+                if (Math.abs(pModel.obj[j]) > 1e-12) {
+                    nzObjCnt++;
+                    lastNz = j;
+                    if (nzObjCnt > 1) break;
+                }
+            }
+            if (nzObjCnt == 1 && lastNz >= 0) {
+                this.singleObjVar = lastNz;
+                this.singleObjCoeff = pModel.obj[lastNz];
+            }
+        }
 
         // Handle case where presolve fixed all variables
         if (pModel.numVars == 0) {
@@ -255,23 +281,28 @@ public final class BranchAndCutSolver {
         List<Cut> rootCuts = new ArrayList<>();
         int baseSoft = Math.min(120, Math.max(40, pModel.numRows / 2));
         int softRootCutCap = Math.max(20, (int) Math.round(baseSoft * config.rootCutSoftCapScale));
-        int hardRootCutCap = Math.min(config.maxHardRootCuts, Math.max(softRootCutCap, pModel.numRows));
+        int hardRootCutCap = Math.min(config.maxHardRootCuts, Math.max(softRootCutCap, (pModel.numRows * 3) / 2));
         if (config.enableCuts && pRoot.basis != null && pModel.numRows > 0 && pModel.hasIntegerOrBinaryVars()) {
             CutManager rootCutMgr = new CutManager(pModel, config, conflictGraph, vubMap, stats);
             double prevObj = pRoot.objVal;
             int stallCount = 0;
             boolean lastRoundStrong = false;
 
-            for (int round = 0; round < config.maxCutRoundsRoot; round++) {
+            int maxRootRounds = config.enableDynamicAdaptation
+                    ? Math.max(config.maxCutRoundsRoot, 30)
+                    : config.maxCutRoundsRoot;
+            for (int round = 0; round < maxRootRounds; round++) {
+                boolean pastProfileRounds = (round >= config.maxCutRoundsRoot);
                 if (pRoot.objVal >= globalCutoff - 1e-9
                         || stats.lpSolves.get() >= config.maxSimplexes
                         || rootCuts.size() >= hardRootCutCap
-                        || (rootCuts.size() >= softRootCutCap && !lastRoundStrong)) {
+                        || (rootCuts.size() >= softRootCutCap && !lastRoundStrong)
+                        || (pastProfileRounds && !lastRoundStrong)) {
                     break;
                 }
                 List<Cut> newCuts = rootCutMgr.separate(rootSolver, pRoot.primalValues, rootLb, rootUb, true);
-                if (rootCuts.size() >= softRootCutCap && !newCuts.isEmpty()) {
-                    // Beyond the soft cap, only keep sparse cuts (<= 32 nnz) to keep child LP factorizations fast
+                if ((rootCuts.size() >= softRootCutCap || pastProfileRounds) && !newCuts.isEmpty()) {
+                    // Beyond soft cap or profile round cap, only keep sparse cuts (<= 32 nnz) to keep child LPs fast
                     List<Cut> sparse = new ArrayList<>(newCuts.size());
                     for (Cut c : newCuts) {
                         if (c.cols.length <= 32) {
@@ -303,7 +334,35 @@ public final class BranchAndCutSolver {
                     return new SolveOutcome(SolutionType.VUOTUM, relaxedValues, null, stats);
                 }
                 if (nextRes.status != DualSimplexSolver.LpStatus.OPTIMAL) {
-                    break;
+                    // Roll back failed cuts so rootSolver stays synchronized with rootCuts
+                    rootSolver.truncateCuts(pModel.numRows + rootCuts.size());
+                    // Retry once with sparse cuts only if NUMERICAL_ERROR occurred on a mixed batch
+                    if (nextRes.status == DualSimplexSolver.LpStatus.NUMERICAL_ERROR && newCuts.size() > 1) {
+                        List<Cut> cleanSparse = new ArrayList<>();
+                        for (Cut c : newCuts) {
+                            if (c.cols.length <= 20 && c.type != Cut.CutType.GMI) {
+                                cleanSparse.add(c);
+                            }
+                        }
+                        if (!cleanSparse.isEmpty() && cleanSparse.size() < newCuts.size()) {
+                            tLp = System.nanoTime();
+                            DualSimplexSolver.LpResult retryRes = rootSolver.addCutsAndReoptimize(cleanSparse, config.maxLpIterations);
+                            stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+                            stats.lpSolves.incrementAndGet();
+                            stats.simplexIterations.addAndGet(retryRes.iterations);
+                            if (retryRes.status == DualSimplexSolver.LpStatus.OPTIMAL && retryRes.primalValues != null) {
+                                newCuts = cleanSparse;
+                                nextRes = retryRes;
+                            } else {
+                                rootSolver.truncateCuts(pModel.numRows + rootCuts.size());
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
                 }
                 pRoot = nextRes;
                 rootCuts.addAll(newCuts);
@@ -343,8 +402,17 @@ public final class BranchAndCutSolver {
             tryUpdateIncumbent(postCutOrig, false);
         }
 
-        // Root diving & feasibility pump heuristics
+        // Root partition rounding, diving & feasibility pump heuristics (+ post-incumbent objective-cutoff re-cuts!)
         if (config.enableHeuristics && pRoot.objVal < globalCutoff - 1e-9) {
+            double[] partCand = PrimalHeuristics.tryPartitionRounding(
+                    rootSolver, pModel, originalModel, postMap,
+                    pRoot.primalValues, rootLb, rootUb, pRoot.basis, config, stats);
+            if (partCand != null) {
+                tryUpdateIncumbent(partCand, true);
+                if (config.justTakeFeasible && incumbentValues != null) {
+                    return new SolveOutcome(SolutionType.FEASIBLE, relaxedValues, incumbentValues, stats);
+                }
+            }
             double[] diveCand = PrimalHeuristics.tryDiving(
                     rootSolver, pModel, originalModel, postMap,
                     pRoot.primalValues, rootLb, rootUb, pRoot.basis, config, stats);
@@ -365,6 +433,91 @@ public final class BranchAndCutSolver {
             }
         }
 
+        // If a single-variable objective bound can be tightened from the root incumbent (e.g. min-max / bottleneck MILP),
+        // propagate the tighter cutoff bound and run a short post-incumbent cut & dive pass!
+        if (incumbentValues != null && singleObjVar >= 0 && pRoot.objVal < globalCutoff - 1e-9) {
+            CutManager postCutMgr = (config.enableCuts && pModel.numRows > 0 && pModel.hasIntegerOrBinaryVars())
+                    ? new CutManager(pModel, config, conflictGraph, vubMap, stats)
+                    : null;
+            for (int outer = 0; outer < 3; outer++) {
+                if (!applyObjectiveCutoffToBounds(pModel, rootLb, rootUb)) {
+                    break;
+                }
+                if (rootLb[singleObjVar] > rootUb[singleObjVar] + config.primalTol) {
+                    stats.bestBound = stats.incumbentObj;
+                    return new SolveOutcome(SolutionType.OPTIMUM, relaxedValues, incumbentValues, stats);
+                }
+                tLp = System.nanoTime();
+                DualSimplexSolver.LpResult tightRes = rootSolver.warmStartSolve(
+                        pRoot.basis, rootLb, rootUb, config.maxLpIterations, false);
+                stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+                stats.lpSolves.incrementAndGet();
+                stats.simplexIterations.addAndGet(tightRes.iterations);
+                if (tightRes.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
+                    stats.bestBound = stats.incumbentObj;
+                    return new SolveOutcome(SolutionType.OPTIMUM, relaxedValues, incumbentValues, stats);
+                }
+                if (tightRes.status != DualSimplexSolver.LpStatus.OPTIMAL || tightRes.primalValues == null) {
+                    break;
+                }
+                pRoot = tightRes;
+                if (pRoot.objVal >= globalCutoff - 1e-9) {
+                    stats.bestBound = stats.incumbentObj;
+                    return new SolveOutcome(SolutionType.OPTIMUM, relaxedValues, incumbentValues, stats);
+                }
+                if (postCutMgr != null) {
+                    for (int cr = 0; cr < 6 && rootCuts.size() < hardRootCutCap; cr++) {
+                        List<Cut> newCuts = postCutMgr.separate(rootSolver, pRoot.primalValues, rootLb, rootUb, true);
+                        if (newCuts.isEmpty()) break;
+                        int rem = hardRootCutCap - rootCuts.size();
+                        if (newCuts.size() > rem) {
+                            newCuts = new ArrayList<>(newCuts.subList(0, rem));
+                        }
+                        tLp = System.nanoTime();
+                        DualSimplexSolver.LpResult nextRes = rootSolver.addCutsAndReoptimize(newCuts, config.maxLpIterations);
+                        stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+                        stats.lpSolves.incrementAndGet();
+                        stats.simplexIterations.addAndGet(nextRes.iterations);
+                        if (nextRes.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
+                            stats.bestBound = stats.incumbentObj;
+                            return new SolveOutcome(SolutionType.OPTIMUM, relaxedValues, incumbentValues, stats);
+                        }
+                        if (nextRes.status != DualSimplexSolver.LpStatus.OPTIMAL || nextRes.primalValues == null) {
+                            rootSolver.truncateCuts(pModel.numRows + rootCuts.size());
+                            break;
+                        }
+                        pRoot = nextRes;
+                        rootCuts.addAll(newCuts);
+                        if (pRoot.objVal >= globalCutoff - 1e-9) {
+                            stats.bestBound = stats.incumbentObj;
+                            return new SolveOutcome(SolutionType.OPTIMUM, relaxedValues, incumbentValues, stats);
+                        }
+                    }
+                }
+                if (config.enableHeuristics) {
+                    long verBefore = incumbentVersion.get();
+                    double[] pCand = PrimalHeuristics.tryPartitionRounding(
+                            rootSolver, pModel, originalModel, postMap,
+                            pRoot.primalValues, rootLb, rootUb, pRoot.basis, config, stats);
+                    if (pCand != null) {
+                        tryUpdateIncumbent(pCand, true);
+                    }
+                    double[] dCand = PrimalHeuristics.tryDiving(
+                            rootSolver, pModel, originalModel, postMap,
+                            pRoot.primalValues, rootLb, rootUb, pRoot.basis, config, stats);
+                    if (dCand != null) {
+                        tryUpdateIncumbent(dCand, true);
+                    }
+                    if (incumbentVersion.get() == verBefore) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            stats.rootAfterCutsObj = originalModel.toOriginalObjective(pRoot.objVal);
+        }
+
         if (pRoot.objVal >= globalCutoff - 1e-9) {
             stats.bestBound = stats.incumbentObj;
             SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
@@ -375,9 +528,31 @@ public final class BranchAndCutSolver {
             return new SolveOutcome(SolutionType.MAX_NUM_SIMPLEX, relaxedValues, incumbentValues, stats);
         }
 
-        // 5. Build treeModel incorporating globally valid root cuts
-        this.treeModel = buildTreeModelWithRootCuts(pModel, rootCuts);
+        // 5. Purge inactive root cuts (preserving 100% of the post-cut root bound) and build treeModel
+        List<Cut> activeRootCuts = rootCuts;
+        if (rootCuts.size() > 30 && pRoot.primalValues != null) {
+            double[] xFinal = pRoot.primalValues;
+            List<Cut> kept = new ArrayList<>(rootCuts.size());
+            for (int i = 0; i < rootCuts.size(); i++) {
+                Cut c = rootCuts.get(i);
+                double lhs = 0.0;
+                for (int k = 0; k < c.cols.length; k++) {
+                    lhs += c.vals[k] * xFinal[c.cols[k]];
+                }
+                double slack = c.rhs - lhs;
+                double tolKeep = (c.cols.length <= 12)
+                        ? 0.05 * (1.0 + Math.abs(c.rhs))
+                        : 1e-3 * (1.0 + Math.abs(c.rhs));
+                if (slack <= tolKeep) {
+                    kept.add(c);
+                }
+            }
+            activeRootCuts = kept;
+        }
+        this.treeModel = buildTreeModelWithRootCuts(pModel, activeRootCuts);
         this.treeModel.ensureLocksComputed();
+        this.savedRootLb = Arrays.copyOf(rootLb, rootLb.length);
+        this.savedRootUb = Arrays.copyOf(rootUb, rootUb.length);
         this.propColRows = this.treeModel.getColRowsForPropagation(pModel.numRows, 64);
         this.pseudoCosts = new PseudoCostTable(treeModel.numVars);
 
@@ -394,10 +569,10 @@ public final class BranchAndCutSolver {
 
         // Create initial branch children from root LP solution (re-syncing LP if probing tightened bounds)
         DualSimplexSolver treeRootSolver = new DualSimplexSolver(treeModel, config);
-        BasisSnapshot rootSnap = (rootCuts.isEmpty() || (pRoot.basis != null && pRoot.basis.numRows == treeModel.numRows))
+        BasisSnapshot rootSnap = (activeRootCuts.isEmpty() || (pRoot.basis != null && pRoot.basis.numRows == treeModel.numRows))
                 ? pRoot.basis
                 : null;
-        if (rootSnap != null) {
+        if (rootSnap != null || activeRootCuts.size() < rootCuts.size()) {
             DualSimplexSolver.LpResult reRoot = treeRootSolver.warmStartSolve(rootSnap, rootLb, rootUb, config.maxLpIterations, false);
             if (reRoot.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
                 if (incumbentValues != null) {
@@ -499,6 +674,11 @@ public final class BranchAndCutSolver {
             throw new RuntimeException("Worker failure in Branch-and-Cut", err);
         }
 
+        if (provedOptimalByCutoffRecut.get() && incumbentValues != null) {
+            stats.bestBound = stats.incumbentObj;
+            SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
+            return new SolveOutcome(st, relaxedValues, incumbentValues, stats);
+        }
         if (hitMaxSimplex.get()) {
             return new SolveOutcome(SolutionType.MAX_NUM_SIMPLEX, relaxedValues, incumbentValues, stats);
         }
@@ -546,6 +726,7 @@ public final class BranchAndCutSolver {
         int treeCutLowStreak = 0;
 
         long lastSeenIncVer = incumbentVersion.get();
+        long lastCutoffCheckedVer = lastSeenIncVer;
         long roundingMaskNoInc = Math.max(0L, config.roundingInitialMaskNoInc);
         long roundingMaskWithInc = Math.max(0L, config.roundingInitialMaskWithInc);
         int roundingMisses = 0;
@@ -585,6 +766,14 @@ public final class BranchAndCutSolver {
 
                     // Materialize node bounds from compact delta chain into reusable worker buffers
                     current.materializeBounds(treeModel.lb, treeModel.ub, workLb, workUb);
+                    if (incumbentValues != null && singleObjVar >= 0) {
+                        applyObjectiveCutoffToBounds(treeModel, workLb, workUb);
+                        if (workLb[singleObjVar] > workUb[singleObjVar] + config.primalTol) {
+                            stats.nodesPrunedByBound.incrementAndGet();
+                            current = null;
+                            continue;
+                        }
+                    }
                     SearchNode.BoundDelta currentBounds = current.bounds;
 
                     // Fast incremental local FBBT / VUB / ConflictGraph propagation BEFORE solving LP
@@ -788,6 +977,26 @@ public final class BranchAndCutSolver {
                                         roundingMaskNoInc = Math.min(63L, (roundingMaskNoInc << 1) | 1L);
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    // Global optimality proof check when a new incumbent strictly tightens a single-variable objective bound
+                    if (singleObjVar >= 0 && incumbentValues != null && savedRootLb != null
+                            && !queue.isStopRequested() && cutoffRecutCount.get() < 6) {
+                        long curVer = incumbentVersion.get();
+                        if (curVer != lastCutoffCheckedVer && cutoffRecutRunning.compareAndSet(false, true)) {
+                            try {
+                                lastCutoffCheckedVer = curVer;
+                                cutoffRecutCount.incrementAndGet();
+                                if (tryProveOptimalViaGlobalCutoffCuts()) {
+                                    provedOptimalByCutoffRecut.set(true);
+                                    queue.requestStop();
+                                    current = null;
+                                    break;
+                                }
+                            } finally {
+                                cutoffRecutRunning.set(false);
                             }
                         }
                     }
@@ -1239,6 +1448,98 @@ public final class BranchAndCutSolver {
             return false;
         }
         return tryUpdateIncumbent(candidate, false);
+    }
+
+    /**
+     * Global optimality proof check when a new incumbent strictly tightens a single-variable objective bound:
+     * solves presolvedModelRef with global root bounds + objective cutoff bound and runs up to 6 rounds
+     * of globally valid cuts. Returns true iff no strictly better solution can exist anywhere.
+     */
+    private boolean tryProveOptimalViaGlobalCutoffCuts() {
+        MipModel baseM = (presolvedModelRef != null) ? presolvedModelRef : treeModel;
+        if (baseM == null || savedRootLb == null || savedRootUb == null || singleObjVar < 0) {
+            return false;
+        }
+        double[] gLb = Arrays.copyOf(savedRootLb, savedRootLb.length);
+        double[] gUb = Arrays.copyOf(savedRootUb, savedRootUb.length);
+        if (!applyObjectiveCutoffToBounds(baseM, gLb, gUb)) {
+            return false;
+        }
+        if (gLb[singleObjVar] > gUb[singleObjVar] + config.primalTol) {
+            return true;
+        }
+        DualSimplexSolver gSolver = new DualSimplexSolver(baseM, config);
+        long tLp = System.nanoTime();
+        DualSimplexSolver.LpResult res = gSolver.warmStartSolve(null, gLb, gUb, config.maxLpIterations, false);
+        stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+        stats.lpSolves.incrementAndGet();
+        stats.simplexIterations.addAndGet(res.iterations);
+        if (res.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
+            return true;
+        }
+        if (res.status != DualSimplexSolver.LpStatus.OPTIMAL || res.primalValues == null) {
+            return false;
+        }
+        if (res.objVal >= globalCutoff - 1e-9) {
+            return true;
+        }
+        if (!config.enableCuts || baseM.numRows == 0) {
+            return false;
+        }
+        CutManager gCutMgr = new CutManager(baseM, config, conflictGraph, vubMap, stats);
+        for (int cr = 0; cr < 6; cr++) {
+            List<Cut> newCuts = gCutMgr.separate(gSolver, res.primalValues, gLb, gUb, true);
+            if (newCuts.isEmpty()) {
+                break;
+            }
+            tLp = System.nanoTime();
+            DualSimplexSolver.LpResult nextRes = gSolver.addCutsAndReoptimize(newCuts, config.maxLpIterations);
+            stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+            stats.lpSolves.incrementAndGet();
+            stats.simplexIterations.addAndGet(nextRes.iterations);
+            if (nextRes.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
+                return true;
+            }
+            if (nextRes.status != DualSimplexSolver.LpStatus.OPTIMAL || nextRes.primalValues == null) {
+                break;
+            }
+            res = nextRes;
+            if (res.objVal >= globalCutoff - 1e-9) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean applyObjectiveCutoffToBounds(MipModel model, double[] lb, double[] ub) {
+        if (incumbentValues == null || singleObjVar < 0 || singleObjVar >= lb.length) {
+            return false;
+        }
+        double cutTarget = pureIntegerObjective
+                ? (Math.rint(incumbentInternalObj) - 1.0)
+                : (incumbentInternalObj - 1e-9);
+        double rhsCut = cutTarget - model.objOffset;
+        boolean tightened = false;
+        if (singleObjCoeff < -1e-12) {
+            double newLb = rhsCut / singleObjCoeff;
+            if (model.varType[singleObjVar] != MipModel.VAR_CONTINUOUS) {
+                newLb = pureIntegerObjective ? Math.ceil(newLb - 1e-9) : Math.ceil(newLb - 1e-6);
+            }
+            if (newLb > lb[singleObjVar] + 1e-9) {
+                lb[singleObjVar] = newLb;
+                tightened = true;
+            }
+        } else if (singleObjCoeff > 1e-12) {
+            double newUb = rhsCut / singleObjCoeff;
+            if (model.varType[singleObjVar] != MipModel.VAR_CONTINUOUS) {
+                newUb = pureIntegerObjective ? Math.floor(newUb + 1e-9) : Math.floor(newUb + 1e-6);
+            }
+            if (newUb < ub[singleObjVar] - 1e-9) {
+                ub[singleObjVar] = newUb;
+                tightened = true;
+            }
+        }
+        return tightened;
     }
 
     private synchronized boolean tryUpdateIncumbent(double[] origX, boolean fromHeuristic) {

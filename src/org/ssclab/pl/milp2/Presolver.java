@@ -22,15 +22,29 @@ public final class Presolver {
         public final double[] origFixedValues; // valid when origToPresolved[j] == -1
         public final int origNumRows;
         public final int[] presolvedRowToOrig; // length presolvedNumRows, maps presolved row -> original row index
+        // Ordered affine substitutions (LIFO replay): origX[subElim[k]] = subAlpha[k] * origX[subKeep[k]] + subBeta[k]
+        public final int[] subElim;
+        public final int[] subKeep;
+        public final double[] subAlpha;
+        public final double[] subBeta;
 
         public PostsolveMap(int origNumVars, int presolvedNumVars,
                 int[] origToPresolved, int[] presolvedToOrig, double[] origFixedValues) {
-            this(origNumVars, presolvedNumVars, origToPresolved, presolvedToOrig, origFixedValues, 0, null);
+            this(origNumVars, presolvedNumVars, origToPresolved, presolvedToOrig, origFixedValues, 0, null,
+                    null, null, null, null);
         }
 
         public PostsolveMap(int origNumVars, int presolvedNumVars,
                 int[] origToPresolved, int[] presolvedToOrig, double[] origFixedValues,
                 int origNumRows, int[] presolvedRowToOrig) {
+            this(origNumVars, presolvedNumVars, origToPresolved, presolvedToOrig, origFixedValues,
+                    origNumRows, presolvedRowToOrig, null, null, null, null);
+        }
+
+        public PostsolveMap(int origNumVars, int presolvedNumVars,
+                int[] origToPresolved, int[] presolvedToOrig, double[] origFixedValues,
+                int origNumRows, int[] presolvedRowToOrig,
+                int[] subElim, int[] subKeep, double[] subAlpha, double[] subBeta) {
             this.origNumVars = origNumVars;
             this.presolvedNumVars = presolvedNumVars;
             this.origToPresolved = origToPresolved;
@@ -38,6 +52,10 @@ public final class Presolver {
             this.origFixedValues = origFixedValues;
             this.origNumRows = origNumRows;
             this.presolvedRowToOrig = presolvedRowToOrig;
+            this.subElim = subElim;
+            this.subKeep = subKeep;
+            this.subAlpha = subAlpha;
+            this.subBeta = subBeta;
         }
 
         public double[] unmapSolution(double[] presolvedX) {
@@ -45,6 +63,11 @@ public final class Presolver {
             for (int j = 0; j < origNumVars; j++) {
                 int pj = origToPresolved[j];
                 origX[j] = (pj >= 0 && presolvedX != null) ? presolvedX[pj] : origFixedValues[j];
+            }
+            if (subElim != null && subElim.length > 0) {
+                for (int k = subElim.length - 1; k >= 0; k--) {
+                    origX[subElim[k]] = subAlpha[k] * origX[subKeep[k]] + subBeta[k];
+                }
             }
             return origX;
         }
@@ -243,10 +266,17 @@ public final class Presolver {
 
         boolean[] colFixed = new boolean[n];
         double[] fixedVal = new double[n];
+        boolean[] colSubstituted = new boolean[n];
+        int[] subElimBuf = new int[n];
+        int[] subKeepBuf = new int[n];
+        double[] subAlphaBuf = new double[n];
+        double[] subBetaBuf = new double[n];
+        int subCount = 0;
+        boolean isMilp = orig.hasIntegerOrBinaryVars();
         int fixedCount = 0;
         int tightenCount = 0;
 
-        for (int pass = 0; pass < 10; pass++) {
+        for (int pass = 0; pass < 14; pass++) {
             boolean progress = false;
 
             // 1. Integrality & Semicontinuous bound tightening + fixed variable check
@@ -636,8 +666,395 @@ public final class Presolver {
                 }
             }
 
+            // 4. MILP-only safe doubleton equality substitution (continuous elim) + duplicate degree-1 VUB binary merge
+            if (isMilp && !progress && pass < 12 && n <= 20000 && m <= 20000) {
+                int[] colDeg = new int[n];
+                boolean[] hasZeroConstVub = new boolean[n];
+                for (int i = 0; i < m; i++) {
+                    if (!rowActive[i]) continue;
+                    int[] cols = rCols[i];
+                    double[] vals = rVals[i];
+                    for (int k = 0; k < cols.length; k++) {
+                        colDeg[cols[k]]++;
+                    }
+                    if (cols.length == 2) {
+                        int j0 = cols[0], j1 = cols[1];
+                        boolean b0 = (varType[j0] == MipModel.VAR_BINARY)
+                                || (varType[j0] == MipModel.VAR_INTEGER && lb[j0] >= -1e-9 && ub[j0] <= 1.0 + 1e-9);
+                        boolean b1 = (varType[j1] == MipModel.VAR_BINARY)
+                                || (varType[j1] == MipModel.VAR_INTEGER && lb[j1] >= -1e-9 && ub[j1] <= 1.0 + 1e-9);
+                        if (b0 != b1) {
+                            int contC = b0 ? j1 : j0;
+                            double aCont = b0 ? vals[1] : vals[0];
+                            double aBin = b0 ? vals[0] : vals[1];
+                            if (lb[contC] >= -1e-9) {
+                                if (!Double.isInfinite(rRhs[i]) && aCont > 1e-12 && aBin < -1e-12
+                                        && Math.abs(rRhs[i] / aCont) <= 1e-9) {
+                                    hasZeroConstVub[contC] = true;
+                                }
+                                if (!Double.isInfinite(rLhs[i]) && aCont < -1e-12 && aBin > 1e-12
+                                        && Math.abs(rLhs[i] / aCont) <= 1e-9) {
+                                    hasZeroConstVub[contC] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4a. Doubleton equality substitution: a0*x0 + a1*x1 = b
+                int elimThisPass = 0;
+                for (int i = 0; i < m && elimThisPass < 256; i++) {
+                    if (!rowActive[i]) continue;
+                    int[] cols = rCols[i];
+                    if (cols.length != 2) continue;
+                    if (Double.isInfinite(rLhs[i]) || Double.isInfinite(rRhs[i])
+                            || Math.abs(rRhs[i] - rLhs[i]) > 1e-12) {
+                        continue;
+                    }
+                    int j0 = cols[0], j1 = cols[1];
+                    if (j0 == j1 || colFixed[j0] || colFixed[j1] || colSubstituted[j0] || colSubstituted[j1]) {
+                        continue;
+                    }
+                    double a0 = rVals[i][0];
+                    double a1 = rVals[i][1];
+                    if (Math.abs(a0) <= 1e-10 || Math.abs(a1) <= 1e-10) {
+                        continue;
+                    }
+                    double b = 0.5 * (rLhs[i] + rRhs[i]);
+                    boolean zeroRhs = Math.abs(b) <= 1e-9;
+
+                    boolean can0 = (varType[j0] == MipModel.VAR_CONTINUOUS) && !protectedVar[j0] && colDeg[j0] <= 12;
+                    boolean can1 = (varType[j1] == MipModel.VAR_CONTINUOUS) && !protectedVar[j1] && colDeg[j1] <= 12;
+                    if (!zeroRhs) {
+                        // Do not shift a VUB continuous variable by a nonzero constant (would break constant==0 VUBs)
+                        if (hasZeroConstVub[j0]) can0 = false;
+                        if (hasZeroConstVub[j1]) can1 = false;
+                    }
+                    if (!can0 && !can1) {
+                        continue;
+                    }
+                    int xElim, xKeep;
+                    double aElim, aKeep;
+                    if (can0 && can1) {
+                        // Prefer eliminating lower-degree var; tie-break by keeping VUB var
+                        if (colDeg[j0] < colDeg[j1] || (colDeg[j0] == colDeg[j1] && !hasZeroConstVub[j0] && hasZeroConstVub[j1])) {
+                            xElim = j0; xKeep = j1; aElim = a0; aKeep = a1;
+                        } else {
+                            xElim = j1; xKeep = j0; aElim = a1; aKeep = a0;
+                        }
+                    } else if (can0) {
+                        xElim = j0; xKeep = j1; aElim = a0; aKeep = a1;
+                    } else {
+                        xElim = j1; xKeep = j0; aElim = a1; aKeep = a0;
+                    }
+
+                    // xElim = alpha * xKeep + beta
+                    double alpha = -aKeep / aElim;
+                    double beta = b / aElim;
+                    double absAlpha = Math.abs(alpha);
+                    if (absAlpha < 1e-4 || absAlpha > 1e4 || Math.abs(beta) > 1e9) {
+                        continue;
+                    }
+
+                    // Transfer bounds of xElim onto xKeep
+                    double newLo = lb[xKeep];
+                    double newHi = ub[xKeep];
+                    if (alpha > 0.0) {
+                        if (!Double.isInfinite(lb[xElim])) newLo = Math.max(newLo, (lb[xElim] - beta) / alpha);
+                        if (!Double.isInfinite(ub[xElim])) newHi = Math.min(newHi, (ub[xElim] - beta) / alpha);
+                    } else {
+                        if (!Double.isInfinite(ub[xElim])) newLo = Math.max(newLo, (ub[xElim] - beta) / alpha);
+                        if (!Double.isInfinite(lb[xElim])) newHi = Math.min(newHi, (lb[xElim] - beta) / alpha);
+                    }
+                    if (varType[xKeep] != MipModel.VAR_CONTINUOUS && !isSemi[xKeep]) {
+                        if (!Double.isInfinite(newLo)) newLo = Math.ceil(newLo - 1e-9);
+                        if (!Double.isInfinite(newHi)) newHi = Math.floor(newHi + 1e-9);
+                    }
+                    if (newLo > newHi + pTol) {
+                        stats.presolveTimeNanos.addAndGet(System.nanoTime() - t0);
+                        return new PresolveResult(true, null, null, null, null);
+                    }
+                    if (newLo > lb[xKeep] + 1e-9) { lb[xKeep] = newLo; tightenCount++; }
+                    if (newHi < ub[xKeep] - 1e-9) { ub[xKeep] = newHi; tightenCount++; }
+
+                    // Transfer objective
+                    objOffset += obj[xElim] * beta;
+                    obj[xKeep] += obj[xElim] * alpha;
+                    obj[xElim] = 0.0;
+
+                    // Deactivate doubleton row and substitute xElim in all other active rows
+                    rowActive[i] = false;
+                    colDeg[xKeep]--;
+                    for (int r = 0; r < m; r++) {
+                        if (!rowActive[r]) continue;
+                        int[] rc = rCols[r];
+                        double[] rv = rVals[r];
+                        int posElim = -1;
+                        int posKeep = -1;
+                        for (int k = 0; k < rc.length; k++) {
+                            if (rc[k] == xElim) posElim = k;
+                            else if (rc[k] == xKeep) posKeep = k;
+                        }
+                        if (posElim < 0) continue;
+                        double c = rv[posElim];
+                        double rhsShift = c * beta;
+                        if (!Double.isInfinite(rLhs[r])) rLhs[r] -= rhsShift;
+                        if (!Double.isInfinite(rRhs[r])) rRhs[r] -= rhsShift;
+                        double addToKeep = c * alpha;
+                        if (posKeep >= 0) {
+                            rv[posKeep] += addToKeep;
+                            // Remove posElim
+                            int nLen = rc.length - 1;
+                            int[] nc = new int[nLen];
+                            double[] nv = new double[nLen];
+                            int q = 0;
+                            for (int k = 0; k < rc.length; k++) {
+                                if (k == posElim) continue;
+                                if (Math.abs(rv[k]) > 1e-13) {
+                                    nc[q] = rc[k];
+                                    nv[q] = rv[k];
+                                    q++;
+                                } else if (k == posKeep) {
+                                    colDeg[xKeep]--;
+                                }
+                            }
+                            rCols[r] = (q == nLen) ? nc : Arrays.copyOf(nc, q);
+                            rVals[r] = (q == nLen) ? nv : Arrays.copyOf(nv, q);
+                        } else {
+                            rc[posElim] = xKeep;
+                            rv[posElim] = addToKeep;
+                            colDeg[xKeep]++;
+                        }
+                    }
+
+                    colFixed[xElim] = true;
+                    colSubstituted[xElim] = true;
+                    fixedVal[xElim] = 0.0;
+                    subElimBuf[subCount] = xElim;
+                    subKeepBuf[subCount] = xKeep;
+                    subAlphaBuf[subCount] = alpha;
+                    subBetaBuf[subCount] = beta;
+                    subCount++;
+                    fixedCount++;
+                    elimThisPass++;
+                    progress = true;
+                }
+
+                // 4b. Merge duplicate degree-1 VUB binaries on the same continuous variable x >= 0:
+                // If x <= u1 * y1 and x <= u2 * y2 with deg(y1)=deg(y2)=1, obj[y1]>=0, obj[y2]>=0,
+                // then in any optimal solution y1 == y2 and x <= min(u1, u2) * y1, obj[y1] += obj[y2].
+                if (!progress) {
+                    int[] firstVubRow = new int[n];
+                    int[] firstVubBin = new int[n];
+                    double[] firstVubU = new double[n];
+                    Arrays.fill(firstVubRow, -1);
+
+                    for (int i = 0; i < m; i++) {
+                        if (!rowActive[i]) continue;
+                        int[] cols = rCols[i];
+                        if (cols.length != 2) continue;
+                        boolean isPureLe = Double.isInfinite(rLhs[i]) && !Double.isInfinite(rRhs[i]);
+                        boolean isPureGe = Double.isInfinite(rRhs[i]) && !Double.isInfinite(rLhs[i]);
+                        if (!isPureLe && !isPureGe) continue;
+
+                        int j0 = cols[0], j1 = cols[1];
+                        double a0 = rVals[i][0], a1 = rVals[i][1];
+                        boolean b0 = (varType[j0] == MipModel.VAR_BINARY && !protectedVar[j0]
+                                && lb[j0] >= -1e-9 && ub[j0] <= 1.0 + 1e-9 && ub[j0] - lb[j0] > 0.5);
+                        boolean b1 = (varType[j1] == MipModel.VAR_BINARY && !protectedVar[j1]
+                                && lb[j1] >= -1e-9 && ub[j1] <= 1.0 + 1e-9 && ub[j1] - lb[j1] > 0.5);
+                        if (b0 == b1) continue;
+
+                        int contC = b0 ? j1 : j0;
+                        int binC = b0 ? j0 : j1;
+                        double aCont = b0 ? a1 : a0;
+                        double aBin = b0 ? a0 : a1;
+                        if (varType[contC] != MipModel.VAR_CONTINUOUS || colFixed[contC] || colSubstituted[contC]
+                                || lb[contC] < -1e-9) continue;
+                        if (colDeg[binC] != 1 || colFixed[binC] || colSubstituted[binC] || obj[binC] < -1e-12) continue;
+
+                        double u = -1.0;
+                        if (isPureLe && aCont > 1e-12 && aBin < -1e-12 && Math.abs(rRhs[i] / aCont) <= 1e-9) {
+                            u = -aBin / aCont;
+                        } else if (isPureGe && aCont < -1e-12 && aBin > 1e-12 && Math.abs(rLhs[i] / aCont) <= 1e-9) {
+                            u = aBin / (-aCont);
+                        }
+                        if (u <= 1e-12) continue;
+
+                        if (firstVubRow[contC] < 0) {
+                            firstVubRow[contC] = i;
+                            firstVubBin[contC] = binC;
+                            firstVubU[contC] = u;
+                        } else {
+                            int rKeep = firstVubRow[contC];
+                            int yKeep = firstVubBin[contC];
+                            if (yKeep == binC) continue;
+                            double uMin = Math.min(firstVubU[contC], u);
+                            firstVubU[contC] = uMin;
+
+                            // Rewrite kept row cleanly as 1.0 * x - uMin * yKeep <= 0.0
+                            rCols[rKeep] = new int[] { contC, yKeep };
+                            rVals[rKeep] = new double[] { 1.0, -uMin };
+                            rLhs[rKeep] = Double.NEGATIVE_INFINITY;
+                            rRhs[rKeep] = 0.0;
+
+                            // Merge binC into yKeep
+                            obj[yKeep] += obj[binC];
+                            obj[binC] = 0.0;
+                            rowActive[i] = false;
+                            colFixed[binC] = true;
+                            colSubstituted[binC] = true;
+                            fixedVal[binC] = 0.0;
+                            subElimBuf[subCount] = binC;
+                            subKeepBuf[subCount] = yKeep;
+                            subAlphaBuf[subCount] = 1.0;
+                            subBetaBuf[subCount] = 0.0;
+                            subCount++;
+                            fixedCount++;
+                            progress = true;
+                        }
+                    }
+                }
+            }
+
             if (!progress) {
                 break;
+            }
+        }
+
+        // 5. MILP-only Implied-Integer Detection (equality & objective-locked bottleneck variables)
+        if (isMilp) {
+            int[] upL = new int[n];
+            int[] dnL = new int[n];
+            for (int i = 0; i < m; i++) {
+                if (!rowActive[i]) continue;
+                boolean hL = !Double.isInfinite(rLhs[i]);
+                boolean hR = !Double.isInfinite(rRhs[i]);
+                int[] cols = rCols[i];
+                double[] vals = rVals[i];
+                for (int k = 0; k < cols.length; k++) {
+                    int j = cols[k];
+                    double a = vals[k];
+                    if (hR) { if (a > 0.0) upL[j]++; else if (a < 0.0) dnL[j]++; }
+                    if (hL) { if (a > 0.0) dnL[j]++; else if (a < 0.0) upL[j]++; }
+                }
+            }
+            for (int impPass = 0; impPass < 2; impPass++) {
+                boolean promoted = false;
+                // Case A: Equality row with |a_j| == 1 and all other vars integer/binary with integer coeffs & integer RHS
+                for (int i = 0; i < m; i++) {
+                    if (!rowActive[i]) continue;
+                    if (Double.isInfinite(rLhs[i]) || Double.isInfinite(rRhs[i])
+                            || Math.abs(rRhs[i] - rLhs[i]) > 1e-12) continue;
+                    double b = 0.5 * (rLhs[i] + rRhs[i]);
+                    if (Math.abs(b - Math.rint(b)) > 1e-11) continue;
+                    int[] cols = rCols[i];
+                    double[] vals = rVals[i];
+                    int contVar = -1;
+                    double contA = 0.0;
+                    boolean ok = true;
+                    for (int k = 0; k < cols.length; k++) {
+                        int j = cols[k];
+                        if (colFixed[j]) continue;
+                        double a = vals[k];
+                        if (varType[j] == MipModel.VAR_CONTINUOUS) {
+                            if (contVar >= 0 || isSemi[j] || protectedVar[j]) { ok = false; break; }
+                            contVar = j;
+                            contA = a;
+                        } else if (Math.abs(a - Math.rint(a)) > 1e-11) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok && contVar >= 0 && Math.abs(Math.abs(contA) - 1.0) <= 1e-11) {
+                        varType[contVar] = MipModel.VAR_INTEGER;
+                        if (!Double.isInfinite(lb[contVar])) lb[contVar] = Math.ceil(lb[contVar] - 1e-9);
+                        if (!Double.isInfinite(ub[contVar])) ub[contVar] = Math.floor(ub[contVar] + 1e-9);
+                        if (lb[contVar] > ub[contVar] + pTol) {
+                            stats.presolveTimeNanos.addAndGet(System.nanoTime() - t0);
+                            return new PresolveResult(true, null, null, null, null);
+                        }
+                        if (lb[contVar] >= -1e-9 && ub[contVar] <= 1.0 + 1e-9) {
+                            varType[contVar] = MipModel.VAR_BINARY;
+                        }
+                        promoted = true;
+                    }
+                }
+
+                // Case B: Objective-locked bottleneck/min-max/max-min continuous variable
+                // e.g. min -x_j with downLocks==0 and every row bounding x_j from above has |a_j|==1 & integer other terms
+                boolean[] candImp = new boolean[n];
+                int candCnt = 0;
+                for (int j = 0; j < n; j++) {
+                    if (colFixed[j] || varType[j] != MipModel.VAR_CONTINUOUS || isSemi[j] || protectedVar[j]) {
+                        continue;
+                    }
+                    boolean pushUp = (obj[j] < -1e-12 && dnL[j] == 0 && upL[j] >= 1
+                            && (Double.isInfinite(ub[j]) || Math.abs(ub[j] - Math.rint(ub[j])) <= 1e-11));
+                    boolean pushDn = (obj[j] > 1e-12 && upL[j] == 0 && dnL[j] >= 1
+                            && (Double.isInfinite(lb[j]) || Math.abs(lb[j] - Math.rint(lb[j])) <= 1e-11));
+                    if (pushUp || pushDn) {
+                        candImp[j] = true;
+                        candCnt++;
+                    }
+                }
+                if (candCnt > 0) {
+                    for (int i = 0; i < m; i++) {
+                        if (!rowActive[i]) continue;
+                        int[] cols = rCols[i];
+                        double[] vals = rVals[i];
+                        boolean touchesCand = false;
+                        for (int k = 0; k < cols.length; k++) {
+                            if (candImp[cols[k]]) { touchesCand = true; break; }
+                        }
+                        if (!touchesCand) continue;
+                        // Check row integrality for each candidate variable in this row
+                        boolean rhsInt = Double.isInfinite(rRhs[i]) || Math.abs(rRhs[i] - Math.rint(rRhs[i])) <= 1e-11;
+                        boolean lhsInt = Double.isInfinite(rLhs[i]) || Math.abs(rLhs[i] - Math.rint(rLhs[i])) <= 1e-11;
+                        int contInRow = 0;
+                        boolean allOtherInt = rhsInt && lhsInt;
+                        if (allOtherInt) {
+                            for (int k = 0; k < cols.length; k++) {
+                                int j = cols[k];
+                                if (colFixed[j]) continue;
+                                if (varType[j] == MipModel.VAR_CONTINUOUS) {
+                                    contInRow++;
+                                    if (Math.abs(Math.abs(vals[k]) - 1.0) > 1e-11) {
+                                        allOtherInt = false;
+                                        break;
+                                    }
+                                } else if (Math.abs(vals[k] - Math.rint(vals[k])) > 1e-11) {
+                                    allOtherInt = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!allOtherInt || contInRow != 1) {
+                            for (int k = 0; k < cols.length; k++) {
+                                candImp[cols[k]] = false;
+                            }
+                        }
+                    }
+                    for (int j = 0; j < n; j++) {
+                        if (candImp[j]) {
+                            varType[j] = MipModel.VAR_INTEGER;
+                            if (!Double.isInfinite(lb[j])) lb[j] = Math.ceil(lb[j] - 1e-9);
+                            if (!Double.isInfinite(ub[j])) ub[j] = Math.floor(ub[j] + 1e-9);
+                            if (lb[j] > ub[j] + pTol) {
+                                stats.presolveTimeNanos.addAndGet(System.nanoTime() - t0);
+                                return new PresolveResult(true, null, null, null, null);
+                            }
+                            if (lb[j] >= -1e-9 && ub[j] <= 1.0 + 1e-9) {
+                                varType[j] = MipModel.VAR_BINARY;
+                            }
+                            tightenCount++;
+                            promoted = true;
+                        }
+                    }
+                }
+                if (!promoted) {
+                    break;
+                }
             }
         }
 
@@ -720,7 +1137,12 @@ public final class Presolver {
                 pVars, pRows, orig.maximize, pObj, objOffset, pLb, pUb, pType,
                 pSemi, pSemiLb, pSemiUb, pNames, pRowCols, pRowVals, pRowLhs, pRowRhs, pSos);
 
-        PostsolveMap postMap = new PostsolveMap(n, pVars, origToPresolved, presolvedToOrig, fixedVal, m, presolvedRowToOrig);
+        PostsolveMap postMap = new PostsolveMap(
+                n, pVars, origToPresolved, presolvedToOrig, fixedVal, m, presolvedRowToOrig,
+                subCount > 0 ? Arrays.copyOf(subElimBuf, subCount) : null,
+                subCount > 0 ? Arrays.copyOf(subKeepBuf, subCount) : null,
+                subCount > 0 ? Arrays.copyOf(subAlphaBuf, subCount) : null,
+                subCount > 0 ? Arrays.copyOf(subBetaBuf, subCount) : null);
 
         boolean hasBinary = false;
         for (int pj = 0; pj < pVars; pj++) {

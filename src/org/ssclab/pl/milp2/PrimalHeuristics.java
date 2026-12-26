@@ -107,7 +107,9 @@ public final class PrimalHeuristics {
         double[] curX = Arrays.copyOf(xRootLp, n);
         BasisSnapshot curSnap = snap;
 
-        int maxDepth = Math.min(Math.max(10, config.rootDivingMaxDepth), n + 5);
+        int maxDepth = Math.min(Math.max(60, config.rootDivingMaxDepth), n + 5);
+        int backtracks = 0;
+        final int maxBacktracks = 6;
         for (int step = 0; step < maxDepth; step++) {
             // Pick fractional variable closest to an integer
             int bestVar = -1;
@@ -142,6 +144,9 @@ public final class PrimalHeuristics {
                 }
             }
 
+            double prevLb = dLb[bestVar];
+            double prevUb = dUb[bestVar];
+            double altTarget = Double.NaN;
             if (presolved.isSemicont[bestVar] && curX[bestVar] < presolved.semiLower[bestVar] - config.primalTol) {
                 if (curX[bestVar] < 0.5 * presolved.semiLower[bestVar]) {
                     dLb[bestVar] = 0.0;
@@ -150,13 +155,28 @@ public final class PrimalHeuristics {
                     dLb[bestVar] = Math.max(dLb[bestVar], presolved.semiLower[bestVar]);
                 }
             } else {
-                double target = clamp(Math.rint(curX[bestVar]), dLb[bestVar], dUb[bestVar]);
+                double fl = Math.floor(curX[bestVar]);
+                double cl = Math.ceil(curX[bestVar]);
+                double target = clamp(Math.rint(curX[bestVar]), prevLb, prevUb);
+                double other = (Math.abs(target - fl) < 0.5) ? cl : fl;
+                if (other >= prevLb - 1e-9 && other <= prevUb + 1e-9 && Math.abs(other - target) > 0.5) {
+                    altTarget = clamp(other, prevLb, prevUb);
+                }
                 dLb[bestVar] = target;
                 dUb[bestVar] = target;
             }
 
             DualSimplexSolver.LpResult res = solver.warmStartSolve(curSnap, dLb, dUb, 250, true);
             stats.simplexIterations.addAndGet(res.iterations);
+            if (res.status == DualSimplexSolver.LpStatus.INFEASIBLE
+                    && !Double.isNaN(altTarget) && backtracks < maxBacktracks) {
+                // 1-step flip backtrack to the opposite integer side
+                backtracks++;
+                dLb[bestVar] = altTarget;
+                dUb[bestVar] = altTarget;
+                res = solver.warmStartSolve(curSnap, dLb, dUb, 250, true);
+                stats.simplexIterations.addAndGet(res.iterations);
+            }
             if (res.status != DualSimplexSolver.LpStatus.OPTIMAL) {
                 break;
             }
@@ -171,6 +191,110 @@ public final class PrimalHeuristics {
     }
 
     /**
+     * Set-partitioning / GUB-aware rounding at the root node:
+     * For models with disjoint binary equalities sum_{j in R} x_j = 1 (e.g. assignment, OFDM, scheduling),
+     * fixes argmax_{j in R} xLp[j] = 1 (and all others in R to 0) and solves the continuous/remaining LP
+     * via warm-start Dual Simplex to obtain a feasible solution quickly.
+     */
+    public static double[] tryPartitionRounding(
+            DualSimplexSolver solver,
+            MipModel presolved,
+            MipModel original,
+            Presolver.PostsolveMap map,
+            double[] xLp,
+            double[] nodeLb,
+            double[] nodeUb,
+            BasisSnapshot snap,
+            SolverConfig config,
+            SolverStats stats) {
+
+        int n = presolved.numVars;
+        int m = presolved.numRows;
+        if (n == 0 || m < 4 || xLp == null) {
+            return null;
+        }
+
+        // Detect pure binary set-partitioning rows: sum x_j == 1
+        int[] partRows = new int[m];
+        int partCount = 0;
+        for (int i = 0; i < m; i++) {
+            if (Double.isInfinite(presolved.rowLhs[i]) || Double.isInfinite(presolved.rowRhs[i])
+                    || Math.abs(presolved.rowLhs[i] - 1.0) > 1e-9 || Math.abs(presolved.rowRhs[i] - 1.0) > 1e-9) {
+                continue;
+            }
+            int[] cols = presolved.rowColIdx[i];
+            double[] vals = presolved.rowVal[i];
+            if (cols.length < 2) {
+                continue;
+            }
+            boolean ok = true;
+            for (int k = 0; k < cols.length; k++) {
+                int j = cols[k];
+                if (presolved.varType[j] != MipModel.VAR_BINARY || Math.abs(vals[k] - 1.0) > 1e-9) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                partRows[partCount++] = i;
+            }
+        }
+        if (partCount < 4) {
+            return null;
+        }
+
+        int savedRows = solver.getNumRows();
+        double[] dLb = Arrays.copyOf(nodeLb, n);
+        double[] dUb = Arrays.copyOf(nodeUb, n);
+        boolean[] assigned = new boolean[n];
+
+        for (int p = 0; p < partCount; p++) {
+            int r = partRows[p];
+            int[] cols = presolved.rowColIdx[r];
+            int alreadyOne = -1;
+            int bestCol = -1;
+            double bestVal = -1.0;
+            for (int k = 0; k < cols.length; k++) {
+                int j = cols[k];
+                if (dLb[j] > 0.5) {
+                    alreadyOne = j;
+                    break;
+                }
+                if (dUb[j] > 0.5 && !assigned[j] && xLp[j] > bestVal) {
+                    bestVal = xLp[j];
+                    bestCol = j;
+                }
+            }
+            int pick = (alreadyOne >= 0) ? alreadyOne : bestCol;
+            if (pick < 0) {
+                return null;
+            }
+            for (int k = 0; k < cols.length; k++) {
+                int j = cols[k];
+                double val = (j == pick) ? 1.0 : 0.0;
+                dLb[j] = val;
+                dUb[j] = val;
+                assigned[j] = true;
+            }
+        }
+
+        DualSimplexSolver.LpResult res = solver.warmStartSolve(snap, dLb, dUb, 400, false);
+        stats.simplexIterations.addAndGet(res.iterations);
+        double[] sol = null;
+        if (res.status == DualSimplexSolver.LpStatus.OPTIMAL && res.primalValues != null) {
+            double[] origCand = map.unmapSolution(res.primalValues);
+            original.snapIntegers(origCand);
+            if (original.verifyFeasibility(origCand, config)) {
+                sol = origCand;
+            } else {
+                sol = tryRounding(presolved, original, map, res.primalValues, dLb, dUb, config);
+            }
+        }
+        restoreSolver(solver, savedRows, snap, nodeLb, nodeUb);
+        return sol;
+    }
+
+    /**
      * Lightweight Feasibility Pump at the root node if no incumbent has been found yet.
      */
     public static double[] tryFeasibilityPump(
@@ -181,7 +305,7 @@ public final class PrimalHeuristics {
             SolverConfig config) {
 
         int n = presolved.numVars;
-        if (n == 0 || n > 600 || xLp == null) {
+        if (n == 0 || n > 2000 || xLp == null) {
             return null;
         }
 
