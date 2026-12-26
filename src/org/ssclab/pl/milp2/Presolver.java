@@ -61,6 +61,7 @@ public final class Presolver {
         public final int numVars;
         private final int[][] adj;
         private boolean hasEdges;
+        private int edgeCount;
 
         public ConflictGraph(int numVars) {
             this.numVars = numVars;
@@ -71,28 +72,36 @@ public final class Presolver {
             if (litA == litB || litA < 0 || litB < 0 || litA >= adj.length || litB >= adj.length) {
                 return;
             }
-            addEdge(litA, litB);
-            addEdge(litB, litA);
-            hasEdges = true;
+            boolean addedA = addEdge(litA, litB);
+            boolean addedB = addEdge(litB, litA);
+            if (addedA || addedB) {
+                hasEdges = true;
+                edgeCount++;
+            }
         }
 
-        private void addEdge(int u, int v) {
+        private boolean addEdge(int u, int v) {
             int[] cur = adj[u];
             if (cur == null) {
                 adj[u] = new int[] { v };
-                return;
+                return true;
             }
             for (int x : cur) {
                 if (x == v) {
-                    return;
+                    return false;
                 }
             }
             if (cur.length >= 64) {
-                return;
+                return false;
             }
             int[] next = Arrays.copyOf(cur, cur.length + 1);
             next[cur.length] = v;
             adj[u] = next;
+            return true;
+        }
+
+        public int getEdgeCount() {
+            return edgeCount;
         }
 
         public int[] getNeighbors(int lit) {

@@ -1,6 +1,7 @@
 package org.ssclab.pl.milp2;
 
 import org.ssclab.pl.milp.Epsilons;
+import org.ssclab.pl.milp.StrategyProfile;
 
 /**
  * Configuration parameters and numerical tolerances for the MILP2 Branch-and-Cut solver.
@@ -42,6 +43,149 @@ public final class SolverConfig {
     public int strongBranchIterLimit = 50;
     public int maxPlungeDepth = 24;
 
+    public StrategyProfile strategyProfile = StrategyProfile.AUTO;
+    public boolean enableDynamicAdaptation = true;
+    public boolean extractFeatures = false;
+
+    public double rootCutSoftCapScale = 1.0;
+    public int maxHardRootCuts = 600;
+    public int rinsFirstNode = 250;
+    public int rinsBackoffFactor = 4;
+    public int rootDivingMaxDepth = 35;
+    public int baseEstimatePeriod = 5;
+    public int roundingInitialMaskNoInc = 3;
+    public int roundingInitialMaskWithInc = 7;
+
+    /**
+     * Applies algorithmic parameters for the given {@link StrategyProfile}.
+     * Never modifies numerical tolerances, thread count, simplex/iteration limits,
+     * feasibility mode, or the dynamic adaptation flag.
+     */
+    public void applyProfile(StrategyProfile profile) {
+        if (profile == null || profile == StrategyProfile.AUTO) {
+            return;
+        }
+        switch (profile) {
+            case BALANCED:
+                this.maxCutRoundsRoot = 20;
+                this.maxCutsPerRoundRoot = 30;
+                this.minCutEfficacyRoot = 1e-4;
+                this.rootCutSoftCapScale = 1.0;
+                this.maxHardRootCuts = 600;
+                this.maxCutRoundsTree = 1;
+                this.maxCutDepthTree = 4;
+                this.maxCutsPerRoundTree = 8;
+                this.minCutEfficacyTree = 1e-3;
+                this.enableRootProbing = true;
+                this.reliabilityThreshold = 4;
+                this.strongBranchCandidatesRoot = 8;
+                this.strongBranchCandidatesTree = 4;
+                this.strongBranchIterLimit = 50;
+                this.maxPlungeDepth = 24;
+                this.rinsFirstNode = 250;
+                this.rinsBackoffFactor = 4;
+                this.rootDivingMaxDepth = 35;
+                this.baseEstimatePeriod = 5;
+                this.roundingInitialMaskNoInc = 3;
+                this.roundingInitialMaskWithInc = 7;
+                break;
+            case CUTS_HEAVY:
+                this.maxCutRoundsRoot = 35;
+                this.maxCutsPerRoundRoot = 45;
+                this.minCutEfficacyRoot = 5e-5;
+                this.rootCutSoftCapScale = 1.5;
+                this.maxHardRootCuts = 800;
+                this.maxCutRoundsTree = 2;
+                this.maxCutDepthTree = 7;
+                this.maxCutsPerRoundTree = 12;
+                this.minCutEfficacyTree = 5e-4;
+                this.enableRootProbing = true;
+                this.reliabilityThreshold = 4;
+                this.strongBranchCandidatesRoot = 8;
+                this.strongBranchCandidatesTree = 4;
+                this.strongBranchIterLimit = 50;
+                this.maxPlungeDepth = 20;
+                this.rinsFirstNode = 300;
+                this.rinsBackoffFactor = 4;
+                this.rootDivingMaxDepth = 35;
+                this.baseEstimatePeriod = 8;
+                this.roundingInitialMaskNoInc = 3;
+                this.roundingInitialMaskWithInc = 7;
+                break;
+            case PRIMAL_HEURISTIC:
+                this.maxCutRoundsRoot = 12;
+                this.maxCutsPerRoundRoot = 25;
+                this.minCutEfficacyRoot = 2e-4;
+                this.rootCutSoftCapScale = 0.8;
+                this.maxHardRootCuts = 500;
+                this.maxCutRoundsTree = 1;
+                this.maxCutDepthTree = 2;
+                this.maxCutsPerRoundTree = 6;
+                this.minCutEfficacyTree = 2e-3;
+                this.enableRootProbing = true;
+                this.reliabilityThreshold = 3;
+                this.strongBranchCandidatesRoot = 6;
+                this.strongBranchCandidatesTree = 3;
+                this.strongBranchIterLimit = 40;
+                this.maxPlungeDepth = 36;
+                this.rinsFirstNode = 100;
+                this.rinsBackoffFactor = 3;
+                this.rootDivingMaxDepth = 60;
+                this.baseEstimatePeriod = 2;
+                this.roundingInitialMaskNoInc = 1;
+                this.roundingInitialMaskWithInc = 3;
+                break;
+            case FAST_BRANCH:
+                this.maxCutRoundsRoot = 6;
+                this.maxCutsPerRoundRoot = 15;
+                this.minCutEfficacyRoot = 5e-4;
+                this.rootCutSoftCapScale = 0.5;
+                this.maxHardRootCuts = 300;
+                this.maxCutRoundsTree = 0;
+                this.maxCutDepthTree = 0;
+                this.maxCutsPerRoundTree = 4;
+                this.minCutEfficacyTree = 2e-3;
+                this.enableRootProbing = false;
+                this.reliabilityThreshold = 2;
+                this.strongBranchCandidatesRoot = 4;
+                this.strongBranchCandidatesTree = 2;
+                this.strongBranchIterLimit = 25;
+                this.maxPlungeDepth = 32;
+                this.rinsFirstNode = 500;
+                this.rinsBackoffFactor = 4;
+                this.rootDivingMaxDepth = 25;
+                this.baseEstimatePeriod = 5;
+                this.roundingInitialMaskNoInc = 3;
+                this.roundingInitialMaskWithInc = 7;
+                break;
+            case STRONG_BRANCH_DEEP:
+                this.maxCutRoundsRoot = 20;
+                this.maxCutsPerRoundRoot = 30;
+                this.minCutEfficacyRoot = 1e-4;
+                this.rootCutSoftCapScale = 1.0;
+                this.maxHardRootCuts = 600;
+                this.maxCutRoundsTree = 1;
+                this.maxCutDepthTree = 4;
+                this.maxCutsPerRoundTree = 8;
+                this.minCutEfficacyTree = 1e-3;
+                this.enableRootProbing = true;
+                this.reliabilityThreshold = 8;
+                this.strongBranchCandidatesRoot = 14;
+                this.strongBranchCandidatesTree = 6;
+                this.strongBranchIterLimit = 80;
+                this.maxPlungeDepth = 16;
+                this.rinsFirstNode = 250;
+                this.rinsBackoffFactor = 4;
+                this.rootDivingMaxDepth = 35;
+                this.baseEstimatePeriod = 6;
+                this.roundingInitialMaskNoInc = 3;
+                this.roundingInitialMaskWithInc = 7;
+                break;
+            default:
+                break;
+        }
+    }
+
     public SolverConfig(Epsilons epsilons, int numThreads, int maxSimplexes, int maxLpIterations, boolean justTakeFeasible) {
         double eps = (epsilons != null && epsilons.epsilon != null) ? epsilons.epsilon.getValue() : 1e-10;
         double ieps = (epsilons != null && epsilons.iepsilon != null) ? epsilons.iepsilon.getValue() : 1e-8;
@@ -80,6 +224,17 @@ public final class SolverConfig {
         this.enableStrongBranching = src.enableStrongBranching;
         this.enableRins = src.enableRins;
         this.enableRootProbing = src.enableRootProbing;
+        this.strategyProfile = src.strategyProfile;
+        this.enableDynamicAdaptation = src.enableDynamicAdaptation;
+        this.extractFeatures = src.extractFeatures;
+        this.rootCutSoftCapScale = src.rootCutSoftCapScale;
+        this.maxHardRootCuts = src.maxHardRootCuts;
+        this.rinsFirstNode = src.rinsFirstNode;
+        this.rinsBackoffFactor = src.rinsBackoffFactor;
+        this.rootDivingMaxDepth = src.rootDivingMaxDepth;
+        this.baseEstimatePeriod = src.baseEstimatePeriod;
+        this.roundingInitialMaskNoInc = src.roundingInitialMaskNoInc;
+        this.roundingInitialMaskWithInc = src.roundingInitialMaskWithInc;
     }
 
     SolverConfig withJustTakeFeasible(boolean justTakeFeasible) {
@@ -113,5 +268,8 @@ public final class SolverConfig {
         this.enableStrongBranching = false;
         this.enableRins = false;
         this.enableRootProbing = false;
+        this.strategyProfile = StrategyProfile.BALANCED;
+        this.enableDynamicAdaptation = false;
+        this.extractFeatures = false;
     }
 }

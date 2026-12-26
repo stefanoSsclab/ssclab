@@ -30,9 +30,18 @@ public final class NodeQueue {
     private volatile boolean hasIncumbent;
     private volatile double globalCutoff = Double.POSITIVE_INFINITY;
     private final boolean justTakeFeasible;
+    private final int baseEstimatePeriod;
+    private final boolean dynamicAdaptation;
+    private long lastIncumbentPop;
 
     public NodeQueue(boolean justTakeFeasible) {
+        this(justTakeFeasible, 5, false);
+    }
+
+    public NodeQueue(boolean justTakeFeasible, int baseEstimatePeriod, boolean dynamicAdaptation) {
         this.justTakeFeasible = justTakeFeasible;
+        this.baseEstimatePeriod = Math.max(2, baseEstimatePeriod);
+        this.dynamicAdaptation = dynamicAdaptation;
         this.bestBoundQueue = new PriorityQueue<>(new Comparator<SearchNode>() {
             @Override
             public int compare(SearchNode a, SearchNode b) {
@@ -87,6 +96,7 @@ public final class NodeQueue {
             hasIncumbent = true;
             if (newCutoff < globalCutoff) {
                 globalCutoff = newCutoff;
+                lastIncumbentPop = popCounter;
             }
         } finally {
             lock.unlock();
@@ -196,7 +206,32 @@ public final class NodeQueue {
     }
 
     private SearchNode pollValidNodeLocked() {
-        boolean useEstimate = !hasIncumbent || justTakeFeasible || ((popCounter % 5) == 0);
+        boolean useEstimate;
+        if (!dynamicAdaptation) {
+            useEstimate = !hasIncumbent || justTakeFeasible || ((popCounter % baseEstimatePeriod) == 0L);
+        } else if (justTakeFeasible) {
+            useEstimate = true;
+        } else if (!hasIncumbent) {
+            // 90% Best-Estimate + 10% Best-Bound even without incumbent to avoid stalling on infeasible models
+            useEstimate = (popCounter % 10L) != 0L;
+        } else {
+            double bestBound = peekBestOpenBoundLocked();
+            double relGap = (Double.isFinite(bestBound) && Double.isFinite(globalCutoff))
+                    ? Math.max(0.0, (globalCutoff - bestBound) / (1.0 + Math.abs(globalCutoff)))
+                    : 1.0;
+            long popsSinceInc = popCounter - lastIncumbentPop;
+            int period;
+            if (relGap < 0.02 && popsSinceInc < 200L) {
+                // Closing gap: favor Best-Bound strongly
+                period = Math.min(16, Math.max(2, baseEstimatePeriod * 2));
+            } else if ((relGap > 0.15 && popsSinceInc > 400L) || popsSinceInc > 1000L) {
+                // Sustained primal stall or wide gap: moderately increase Best-Estimate share
+                period = Math.max(2, Math.min(baseEstimatePeriod, Math.max(3, (baseEstimatePeriod * 2) / 3)));
+            } else {
+                period = baseEstimatePeriod;
+            }
+            useEstimate = (popCounter % period) == 0L;
+        }
         PriorityQueue<SearchNode> primary = useEstimate ? bestEstimateQueue : bestBoundQueue;
         PriorityQueue<SearchNode> secondary = useEstimate ? bestBoundQueue : bestEstimateQueue;
         while (!primary.isEmpty()) {
@@ -241,17 +276,21 @@ public final class NodeQueue {
     public double peekBestOpenBound() {
         lock.lock();
         try {
-            while (!bestBoundQueue.isEmpty()) {
-                SearchNode top = bestBoundQueue.peek();
-                if (top.removed) {
-                    bestBoundQueue.poll();
-                    continue;
-                }
-                return top.parentBound;
-            }
-            return Double.POSITIVE_INFINITY;
+            return peekBestOpenBoundLocked();
         } finally {
             lock.unlock();
         }
+    }
+
+    private double peekBestOpenBoundLocked() {
+        while (!bestBoundQueue.isEmpty()) {
+            SearchNode top = bestBoundQueue.peek();
+            if (top.removed) {
+                bestBoundQueue.poll();
+                continue;
+            }
+            return top.parentBound;
+        }
+        return Double.POSITIVE_INFINITY;
     }
 }

@@ -3,6 +3,8 @@ package org.ssclab.pl.milp2;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
+import org.ssclab.pl.milp.StrategyProfile;
+
 /**
  * Thread-safe performance and numerical diagnostic statistics for MILP2.
  */
@@ -45,6 +47,10 @@ public final class SolverStats {
 
     public volatile double maxPrimalResidual;
     public volatile double maxDualResidual;
+
+    public volatile StrategyProfile resolvedProfile = StrategyProfile.BALANCED;
+    public volatile boolean dynamicAdaptationEnabled = false;
+    public volatile ModelFeatures modelFeatures;
 
     public void recordResidual(double primalRes, double dualRes) {
         if (primalRes > maxPrimalResidual) {

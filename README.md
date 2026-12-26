@@ -42,6 +42,7 @@ implementation 'org.ssclab:SSC-LP:5.1.5'
   - Multi-family cutting planes: **GMI**, **MIR** and 2-row aggregated **c-MIR**, **Lifted Knapsack Cover**, **Clique**, and **Flow Cover** cuts.
   - Primal heuristics: lock-guided rounding, fractional diving, Feasibility Pump, and **RINS** (*Relaxation Induced Neighborhood Search*).
   - Reliability branching (strong branching + pseudo-costs), reduced-cost variable fixing, and memory-bounded search.
+  - **Adaptive Search & Strategy Selection (`StrategyProfile.AUTO` by default)**: zero-dependency offline-trained Bayesian strategy selector (from 18 structural & Root-LP features) combined with **online dynamic Branch-and-Cut adaptation** (adaptive rounding frequency, EMA-throttled tree cuts, and gap-aware Best-Bound/Best-Estimate balance) — without ever altering numerical tolerances.
 - **Rich Modeling Capabilities**: Continuous, integer, binary, semi-continuous (`sec`), semi-integer variables, and all 8 **Special Ordered Sets (`SOS1` / `SOS2`)** variants.
 - **Exact LP Dual Solutions**: Full original-space dual recovery — shadow prices, reduced costs, dual constraints, and strong duality via `DualSolution`.
 - **6 Input Formats + Structured JSON Output**:
@@ -49,6 +50,31 @@ implementation 'org.ssclab:SSC-LP:5.1.5'
   - **MPS** (fixed & free-field, `OBJSENSE`, `RANGES`, `BOUNDS`, `INTORG`/`INTEND`, `SOS`)
   - **Programmatic Matrix API** (`LinearObjectiveFunction`, `Constraint`, `ListConstraints`)
   - **JSON** (`JsonProblem` input & `JsonSolution` output with optional metadata, bounds, constraints, relaxed and dual solutions)
+
+---
+
+## Adaptive Branch-and-Cut & Strategy Profiles (`StrategyProfile`)
+
+Different MILP families respond very differently to cutting planes, primal heuristics, and strong branching. **SSC-LP** adapts automatically at two complementary levels — with **zero runtime ML dependencies** and **strictly untouched numerical tolerances**:
+
+1. **Automatic Profile Selection (`StrategyProfile.AUTO`, default):**
+   Right after Presolve and the presolved Root LP (before the root cut loop), SSC-LP extracts 18 scale-invariant structural and Root-LP features (problem size, sparsity, presolve reduction, binary/integer mix, equality & set-packing/covering structure, coefficient dynamic range, VUB & conflict-graph density, fractionality, LP iterations/row, and dual degeneracy). A lightweight, offline-trained **Gaussian Naive Bayes** classifier (frozen static weights in pure Java) selects the best profile, falling back safely to `BALANCED` whenever posterior confidence is below the safety threshold (`0.62`).
+2. **Online Dynamic Branch-and-Cut Adaptation (`setDynamicAdaptation(true)`, default):**
+   While the search tree progresses, each worker dynamically adjusts:
+   - **Rounding frequency:** backs off exponentially after consecutive misses and resets immediately whenever a better incumbent is found.
+   - **In-tree cutting planes:** monitors empirical cut effectiveness via an exponential moving average (EMA), throttling depth and cadence when tree cuts stop improving the dual bound or pruning nodes.
+   - **Best-Bound / Best-Estimate balance:** shifts toward Best-Bound when the relative optimality gap closes (`< 2%`), shifts moderately toward Best-Estimate during sustained primal stalls, and mixes 10% Best-Bound even before the first incumbent to prove infeasibility faster.
+
+### Available Strategy Profiles — When to Choose Each
+
+| Profile | Algorithmic Emphasis | Best Suited For |
+|---|---|---|
+| **`AUTO`** *(default)* | Automatic Bayesian selection after Presolve + Root LP with safe fallback to `BALANCED` | General-purpose use and mixed/unknown MILP workloads |
+| **`BALANCED`** | Balanced cuts, probing, reliability branching, plunging, and 20% BE / 80% BB baseline | Reproducible baseline behavior without automatic profile switching |
+| **`CUTS_HEAVY`** | Aggressive root & tree cuts (more rounds, larger cut budget, deeper tree separation) + stronger Best-Bound bias | Network design, fixed-charge/flow, Big-M, and general-integer models with wide LP-relaxation gaps |
+| **`PRIMAL_HEURISTIC`** | Deeper root diving, more frequent rounding & RINS, deeper plunging, and stronger Best-Estimate bias | Equality-heavy models, scheduling/timetabling, feasibility-hard instances, or `justTakeFeasible` runs |
+| **`FAST_BRANCH`** | Minimal root cuts, no tree cuts or root probing, compact strong branching, longer plunges | Low-fractionality Root LPs, sparse set-packing/covering models, and large instances where high node throughput wins |
+| **`STRONG_BRANCH_DEEP`** | Higher pseudo-cost reliability threshold, more strong-branching candidates & iterations, shorter plunges | Hard binary combinatorial models, high dual degeneracy, and strongly fractional relaxations |
 
 ---
 
@@ -123,7 +149,7 @@ public class MilpTextExample {
 }
 ```
 
-### 3. Solving a Standard `.mps` File (MIPLIB) with Multi-Threading
+### 3. Solving a Standard `.mps` File (MIPLIB) with Multi-Threading & `AUTO` Diagnostics
 
 ```java
 import java.nio.file.Paths;
@@ -133,13 +159,17 @@ import org.ssclab.pl.milp.util.MILPThreadsNumber;
 
 public class MpsExample {
     public static void main(String[] args) throws Exception {
+        // Uses StrategyProfile.AUTO and online dynamic adaptation by default
         MILP milp = new MILP(Paths.get("problem.mps"), FormatType.MPS)
                 .setThreadsNumber(MILPThreadsNumber.N_8); // or AUTO / setThreadsNumber(8)
 
         SolutionType status = milp.resolve();
 
         if (status == SolutionType.OPTIMAL) {
-            System.out.println("Optimal value: " + milp.getSolution().getOptimumValue());
+            System.out.println("Optimal value    : " + milp.getSolution().getOptimumValue());
+            System.out.println("Resolved profile : " + milp.getLastResolvedProfile());
+            System.out.println("Nodes / Cuts     : " + milp.getLastNodesExplored()
+                    + " / " + milp.getLastCutsAdded());
         } else {
             System.out.println("Status: " + status);
         }
@@ -147,7 +177,35 @@ public class MpsExample {
 }
 ```
 
-### 4. Programmatic Matrix Format with `SOS2`
+### 4. Selecting a Specific `StrategyProfile` or Static Mode Explicitly
+
+```java
+import java.nio.file.Paths;
+import org.ssclab.pl.milp.*;
+import org.ssclab.pl.milp.FormatTypeInput.FormatType;
+
+public class StrategyProfileExample {
+    public static void main(String[] args) throws Exception {
+        // Example A: Force CUTS_HEAVY on a fixed-charge / Big-M model (with online adaptation active)
+        MILP cutsMilp = new MILP(Paths.get("network_design.mps"), FormatType.MPS)
+                .setStrategyProfile(StrategyProfile.CUTS_HEAVY);
+        cutsMilp.resolve();
+
+        // Example B: Feasibility-hard model — emphasize early primal solutions
+        MILP primalMilp = new MILP(Paths.get("scheduling.mps"), FormatType.MPS)
+                .setStrategyProfile(StrategyProfile.PRIMAL_HEURISTIC);
+        primalMilp.resolve();
+
+        // Example C: Fixed static baseline (no automatic profile selection, no online adaptation)
+        MILP staticBaseline = new MILP(Paths.get("problem.mps"), FormatType.MPS)
+                .setStrategyProfile(StrategyProfile.BALANCED)
+                .setDynamicAdaptation(false);
+        staticBaseline.resolve();
+    }
+}
+```
+
+### 5. Programmatic Matrix Format with `SOS2`
 
 ```java
 import org.ssclab.pl.milp.*;

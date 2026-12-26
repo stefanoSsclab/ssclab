@@ -107,7 +107,7 @@ public final class PrimalHeuristics {
         double[] curX = Arrays.copyOf(xRootLp, n);
         BasisSnapshot curSnap = snap;
 
-        int maxDepth = Math.min(35, n + 5);
+        int maxDepth = Math.min(Math.max(10, config.rootDivingMaxDepth), n + 5);
         for (int step = 0; step < maxDepth; step++) {
             // Pick fractional variable closest to an integer
             int bestVar = -1;

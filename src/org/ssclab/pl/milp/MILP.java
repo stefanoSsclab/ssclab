@@ -32,6 +32,7 @@ import org.ssclab.pl.milp.simplex.SimplexException;
 import org.ssclab.pl.milp.util.MILPThreadsNumber;
 import org.ssclab.pl.milp2.BranchAndCutSolver;
 import org.ssclab.pl.milp2.MipModel;
+import org.ssclab.pl.milp2.ModelFeatures;
 import org.ssclab.pl.milp2.SolverConfig;
 import org.ssclab.pl.milp2.SolverStats;
 
@@ -41,7 +42,15 @@ import org.ssclab.ref.Input;
  * Modern high-performance Mixed-Integer Linear Programming (MILP) solver based on
  * Revised Dual Simplex with warm-start and Sparse LU factorization, Presolve,
  * Multi-family Cutting Planes (GMI, MIR, Lifted Cover, Clique, Flow Cover),
- * Primal Heuristics, Reliability Branching, and Parallel Branch-and-Cut.
+ * Primal Heuristics (Rounding, Diving, Feasibility Pump, RINS),
+ * Reliability Branching, and Parallel Branch-and-Cut.
+ *
+ * <p>By default, {@code MILP} runs with {@link StrategyProfile#AUTO} (zero-dependency
+ * Bayesian profile selection after Presolve + Root LP) and online dynamic Branch-and-Cut
+ * adaptation enabled ({@link #setDynamicAdaptation(boolean)}). Both can be customized
+ * without ever altering numerical tolerances.</p>
+ *
+ * @see StrategyProfile
  */
 public final class MILP {
 
@@ -55,6 +64,10 @@ public final class MILP {
     private int numMaxSimplex = 1_000_000_000;
     private int numMaxIteration = 10_000_000;
     private boolean isJustTakeFeasibleSolution;
+    private StrategyProfile strategyProfile = StrategyProfile.AUTO;
+    private boolean dynamicAdaptation = true;
+    private boolean extractFeatures = false;
+    private SolverStats lastStats;
     private MILPThreadsNumber threadNumber = MILPThreadsNumber.AUTO;
     private Integer customThreadCount = null;
     private final Meta meta = new Meta();
@@ -422,6 +435,145 @@ public final class MILP {
         return this;
     }
 
+    /**
+     * Sets the algorithmic search strategy profile (default {@link StrategyProfile#AUTO}).
+     *
+     * <p>Profiles control only algorithmic parameters (cutting planes, probing, strong
+     * branching, diving, RINS cadence, and node-selection balance). Numerical tolerances
+     * are never altered by any profile.</p>
+     *
+     * <pre>{@code
+     * MILP milp = new MILP(path, FormatType.MPS)
+     *         .setStrategyProfile(StrategyProfile.CUTS_HEAVY);
+     * milp.resolve();
+     * }</pre>
+     *
+     * @param strategyProfile non-null strategy profile
+     * @return this MILP instance for chaining
+     * @see StrategyProfile
+     * @see #getLastResolvedProfile()
+     */
+    public MILP setStrategyProfile(StrategyProfile strategyProfile) {
+        this.strategyProfile = Objects.requireNonNull(strategyProfile, "strategyProfile must not be null");
+        return this;
+    }
+
+    /**
+     * Returns the configured search strategy profile (default {@link StrategyProfile#AUTO}).
+     *
+     * @return configured {@link StrategyProfile}
+     */
+    public StrategyProfile getStrategyProfile() {
+        return this.strategyProfile;
+    }
+
+    /**
+     * Enables or disables online dynamic Branch-and-Cut adaptation (enabled by default).
+     *
+     * <p>When enabled, worker threads adapt three runtime controls around the active
+     * {@link StrategyProfile} without altering numerical tolerances:</p>
+     * <ul>
+     *   <li><b>Adaptive rounding frequency:</b> backs off exponentially after consecutive
+     *       misses and resets immediately whenever a new incumbent is discovered.</li>
+     *   <li><b>EMA-guided tree cuts:</b> tracks the empirical bound-improvement / pruning
+     *       rate of in-tree cuts and scales depth and separation cadence automatically.</li>
+     *   <li><b>Gap-aware Best-Bound / Best-Estimate balance:</b> shifts toward Best-Bound
+     *       as the relative gap closes, toward Best-Estimate during sustained primal stalls,
+     *       and mixes 10% Best-Bound even before the first incumbent to handle infeasible models.</li>
+     * </ul>
+     *
+     * @param enabled {@code true} to enable online adaptation (default), {@code false} for static parameters
+     * @return this MILP instance for chaining
+     */
+    public MILP setDynamicAdaptation(boolean enabled) {
+        this.dynamicAdaptation = enabled;
+        return this;
+    }
+
+    /**
+     * Returns whether online dynamic Branch-and-Cut adaptation is enabled.
+     *
+     * @return {@code true} if online adaptation is enabled
+     */
+    public boolean isDynamicAdaptation() {
+        return this.dynamicAdaptation;
+    }
+
+    /**
+     * Enables or disables extraction of the 18 structural and Root-LP features even when
+     * the profile is not {@link StrategyProfile#AUTO} (useful for diagnostics or offline
+     * benchmarking). When {@link StrategyProfile#AUTO} is active, features are always
+     * extracted automatically.
+     *
+     * @param enabled {@code true} to retain model features after the next {@link #resolve()}
+     * @return this MILP instance for chaining
+     * @see #getLastModelFeatures()
+     * @see #getModelFeatureNames()
+     */
+    public MILP setExtractFeatures(boolean enabled) {
+        this.extractFeatures = enabled;
+        return this;
+    }
+
+    /**
+     * Returns the concrete strategy profile actually applied during the last {@link #resolve()}
+     * call (for example, the profile selected when {@link StrategyProfile#AUTO} was configured).
+     *
+     * @return resolved {@link StrategyProfile}
+     */
+    public StrategyProfile getLastResolvedProfile() {
+        return (this.lastStats != null) ? this.lastStats.resolvedProfile : this.strategyProfile;
+    }
+
+    /**
+     * Returns a copy of the 18 structural/Root-LP features extracted during the last
+     * {@link #resolve()} call, or {@code null} if feature extraction was not triggered.
+     *
+     * @return feature vector or {@code null}
+     */
+    public double[] getLastModelFeatures() {
+        if (this.lastStats == null || this.lastStats.modelFeatures == null) {
+            return null;
+        }
+        return this.lastStats.modelFeatures.toArray();
+    }
+
+    /**
+     * Returns the ordered names of the 18 structural/Root-LP features.
+     *
+     * @return copy of feature names array
+     */
+    public static String[] getModelFeatureNames() {
+        return ModelFeatures.getNamesCopy();
+    }
+
+    /**
+     * Returns the number of Branch-and-Cut nodes explored during the last {@link #resolve()} call.
+     *
+     * @return nodes explored, or {@code 0} if not yet solved
+     */
+    public long getLastNodesExplored() {
+        return (this.lastStats != null) ? this.lastStats.nodesExplored.get() : 0L;
+    }
+
+    /**
+     * Returns the number of LP solves performed during the last {@link #resolve()} call.
+     *
+     * @return LP solves, or {@code 0} if not yet solved
+     */
+    public long getLastLpSolves() {
+        return (this.lastStats != null) ? this.lastStats.lpSolves.get() : 0L;
+    }
+
+    /**
+     * Returns the number of cutting planes added during the last {@link #resolve()} call.
+     *
+     * @return cuts added, or {@code 0} if not yet solved
+     */
+    public int getLastCutsAdded() {
+        return (this.lastStats != null) ? this.lastStats.cutsAdded.get() : 0;
+    }
+
     public MILP setTitle(String title) {
         this.title = title;
         return this;
@@ -459,9 +611,13 @@ public final class MILP {
                 numMaxSimplex,
                 numMaxIteration,
                 isJustTakeFeasibleSolution);
+        config.strategyProfile = this.strategyProfile;
+        config.enableDynamicAdaptation = this.dynamicAdaptation;
+        config.extractFeatures = this.extractFeatures;
 
         BranchAndCutSolver solver = new BranchAndCutSolver(canonicalModel, config);
         BranchAndCutSolver.SolveOutcome outcome = solver.solve();
+        this.lastStats = outcome.stats;
 
         this.typeSolution = outcome.status;
         if (outcome.relaxedValues != null) {
@@ -488,6 +644,8 @@ public final class MILP {
         meta.put("optimizationDuration", RB.getHhMmSsMmm((end - start)));
         logger.log(SscLevel.INFO, RB.getString("it.ssc.pl.milp.MILP.msg3") + lpSolves);
         meta.put("numberOfSimplices", lpSolves);
+        meta.put("strategyProfile", st.resolvedProfile.name());
+        meta.put("dynamicAdaptation", st.dynamicAdaptationEnabled);
 
         logDiagnostics(st);
 
@@ -544,10 +702,12 @@ public final class MILP {
         double cutMs = st.cutTimeNanos.get() / 1_000_000.0;
         double preMs = st.presolveTimeNanos.get() / 1_000_000.0;
         String msg = String.format(
-                "MILP2 B&C Stats -> Nodes: %d | LP solves: %d | Simplex iters: %d | LP time: %.2f ms | "
+                "MILP2 B&C Stats -> Profile: %s (adaptive=%s) | Nodes: %d | LP solves: %d | Simplex iters: %d | LP time: %.2f ms | "
                         + "Presolve: %dx%d -> %dx%d (fixed=%d, tight=%d, %.2f ms) | "
                         + "Cuts gen/add: %d/%d [GMI=%d, MIR=%d, Cover=%d, Clique=%d, Flow=%d] (%.2f ms) | "
                         + "Heuristics: %d",
+                st.resolvedProfile,
+                st.dynamicAdaptationEnabled,
                 st.nodesExplored.get(),
                 st.lpSolves.get(),
                 st.simplexIterations.get(),
