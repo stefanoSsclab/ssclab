@@ -83,7 +83,10 @@ public final class PrimalHeuristics {
     }
 
     /**
-     * Fractional diving heuristic with warm-start Dual Simplex.
+     * Multi-strategy guided diving heuristic with warm-start Dual Simplex:
+     * - Pass 0: Fractional batch diving (fixes near-integral batches, reaches depth up to 160).
+     * - Pass 1: Lock-guided diving (prefers rounding in the direction with fewer constraint locks).
+     * Returns the best verified original-space solution found across passes, or null.
      */
     public static double[] tryDiving(
             DualSimplexSolver solver,
@@ -101,31 +104,89 @@ public final class PrimalHeuristics {
         if (n == 0 || xRootLp == null) {
             return null;
         }
+
+        double[] bestSol = runSingleDivePass(
+                solver, presolved, original, map, xRootLp, nodeLb, nodeUb, snap, config, stats, false);
+        double bestObj = (bestSol != null)
+                ? original.toInternalObjective(original.evaluateOriginalObjective(bestSol))
+                : Double.POSITIVE_INFINITY;
+
+        // Pass 1: Lock-guided diving (only if model is moderate size so root overhead stays tiny)
+        if (n <= 2500) {
+            double[] lockSol = runSingleDivePass(
+                    solver, presolved, original, map, xRootLp, nodeLb, nodeUb, snap, config, stats, true);
+            if (lockSol != null) {
+                double lockObj = original.toInternalObjective(original.evaluateOriginalObjective(lockSol));
+                if (lockObj < bestObj - 1e-9) {
+                    bestSol = lockSol;
+                }
+            }
+        }
+        return bestSol;
+    }
+
+    private static double[] runSingleDivePass(
+            DualSimplexSolver solver,
+            MipModel presolved,
+            MipModel original,
+            Presolver.PostsolveMap map,
+            double[] xRootLp,
+            double[] nodeLb,
+            double[] nodeUb,
+            BasisSnapshot snap,
+            SolverConfig config,
+            SolverStats stats,
+            boolean lockGuided) {
+
+        int n = presolved.numVars;
         int savedRows = solver.getNumRows();
         double[] dLb = Arrays.copyOf(nodeLb, n);
         double[] dUb = Arrays.copyOf(nodeUb, n);
         double[] curX = Arrays.copyOf(xRootLp, n);
         BasisSnapshot curSnap = snap;
 
-        int maxDepth = Math.min(Math.max(60, config.rootDivingMaxDepth), n + 5);
+        int[] upLocks = lockGuided ? presolved.getUpLocks() : null;
+        int[] downLocks = lockGuided ? presolved.getDownLocks() : null;
+
+        int maxSteps = Math.min(Math.max(120, config.rootDivingMaxDepth * 3), n + 10);
         int backtracks = 0;
-        final int maxBacktracks = 6;
-        for (int step = 0; step < maxDepth; step++) {
-            // Pick fractional variable closest to an integer
+        final int maxBacktracks = 8;
+        int[] batchVars = new int[8];
+        double[] batchPrevLb = new double[8];
+        double[] batchPrevUb = new double[8];
+
+        for (int step = 0; step < maxSteps; step++) {
             int bestVar = -1;
-            double minFracDist = 1.0;
+            double bestScore = Double.POSITIVE_INFINITY;
+            int batchCnt = 0;
+
             for (int j = 0; j < n; j++) {
                 if (presolved.varType[j] == MipModel.VAR_CONTINUOUS) {
                     continue;
                 }
-                double dist = Math.abs(curX[j] - Math.rint(curX[j]));
-                if (dist > config.intTol && dist < minFracDist) {
-                    minFracDist = dist;
+                double xj = curX[j];
+                double dist = Math.abs(xj - Math.rint(xj));
+                if (dist <= config.intTol) {
+                    continue;
+                }
+                if (!lockGuided && dist < 0.04 && batchCnt < 8
+                        && presolved.varType[j] == MipModel.VAR_BINARY && !presolved.isSemicont[j]) {
+                    batchVars[batchCnt++] = j;
+                }
+                double score;
+                if (lockGuided) {
+                    int locksDir = (upLocks[j] <= downLocks[j]) ? upLocks[j] : downLocks[j];
+                    score = locksDir + 0.5 * dist;
+                } else {
+                    score = dist;
+                }
+                if (score < bestScore) {
+                    bestScore = score;
                     bestVar = j;
                 }
             }
+
             if (bestVar < 0) {
-                // Check semicontinuous
                 for (int j = 0; j < n; j++) {
                     if (presolved.isSemicont[j] && curX[j] > config.primalTol
                             && curX[j] < presolved.semiLower[j] - config.primalTol) {
@@ -144,9 +205,37 @@ public final class PrimalHeuristics {
                 }
             }
 
+            // Try batch fixing of near-integral vars first in Pass 0
+            if (!lockGuided && batchCnt >= 2) {
+                for (int b = 0; b < batchCnt; b++) {
+                    int vj = batchVars[b];
+                    batchPrevLb[b] = dLb[vj];
+                    batchPrevUb[b] = dUb[vj];
+                    double target = clamp(Math.rint(curX[vj]), dLb[vj], dUb[vj]);
+                    dLb[vj] = target;
+                    dUb[vj] = target;
+                }
+                DualSimplexSolver.LpResult bRes = solver.warmStartSolve(curSnap, dLb, dUb, 250, true);
+                stats.simplexIterations.addAndGet(bRes.iterations);
+                if (bRes.status == DualSimplexSolver.LpStatus.OPTIMAL && bRes.primalValues != null) {
+                    curX = bRes.primalValues;
+                    curSnap = bRes.basis;
+                    continue;
+                }
+                // Revert batch and fall through to single-variable fix on bestVar
+                for (int b = 0; b < batchCnt; b++) {
+                    int vj = batchVars[b];
+                    dLb[vj] = batchPrevLb[b];
+                    dUb[vj] = batchPrevUb[b];
+                }
+            }
+
             double prevLb = dLb[bestVar];
             double prevUb = dUb[bestVar];
-            double altTarget = Double.NaN;
+            boolean goUp = false;
+            double fl = 0.0;
+            double cl = 0.0;
+            boolean hasAlt = false;
             if (presolved.isSemicont[bestVar] && curX[bestVar] < presolved.semiLower[bestVar] - config.primalTol) {
                 if (curX[bestVar] < 0.5 * presolved.semiLower[bestVar]) {
                     dLb[bestVar] = 0.0;
@@ -155,36 +244,60 @@ public final class PrimalHeuristics {
                     dLb[bestVar] = Math.max(dLb[bestVar], presolved.semiLower[bestVar]);
                 }
             } else {
-                double fl = Math.floor(curX[bestVar]);
-                double cl = Math.ceil(curX[bestVar]);
-                double target = clamp(Math.rint(curX[bestVar]), prevLb, prevUb);
-                double other = (Math.abs(target - fl) < 0.5) ? cl : fl;
-                if (other >= prevLb - 1e-9 && other <= prevUb + 1e-9 && Math.abs(other - target) > 0.5) {
-                    altTarget = clamp(other, prevLb, prevUb);
+                fl = Math.floor(curX[bestVar]);
+                cl = Math.ceil(curX[bestVar]);
+                if (lockGuided) {
+                    if (upLocks[bestVar] < downLocks[bestVar]) {
+                        goUp = true;
+                    } else if (downLocks[bestVar] < upLocks[bestVar]) {
+                        goUp = false;
+                    } else {
+                        goUp = (curX[bestVar] - fl) >= 0.5;
+                    }
+                } else {
+                    goUp = (curX[bestVar] - fl) >= 0.5;
                 }
-                dLb[bestVar] = target;
-                dUb[bestVar] = target;
+                // One-sided bound tightening: exact fixing for binaries [0,1], flexible branching for general integers
+                if (goUp) {
+                    if (cl <= prevUb + 1e-9) {
+                        dLb[bestVar] = Math.max(prevLb, cl);
+                        hasAlt = (fl >= prevLb - 1e-9);
+                    } else {
+                        dUb[bestVar] = Math.min(prevUb, fl);
+                        goUp = false;
+                    }
+                } else {
+                    if (fl >= prevLb - 1e-9) {
+                        dUb[bestVar] = Math.min(prevUb, fl);
+                        hasAlt = (cl <= prevUb + 1e-9);
+                    } else {
+                        dLb[bestVar] = Math.max(prevLb, cl);
+                        goUp = true;
+                    }
+                }
             }
 
             DualSimplexSolver.LpResult res = solver.warmStartSolve(curSnap, dLb, dUb, 250, true);
             stats.simplexIterations.addAndGet(res.iterations);
-            if (res.status == DualSimplexSolver.LpStatus.INFEASIBLE
-                    && !Double.isNaN(altTarget) && backtracks < maxBacktracks) {
-                // 1-step flip backtrack to the opposite integer side
+            if (res.status == DualSimplexSolver.LpStatus.INFEASIBLE && hasAlt && backtracks < maxBacktracks) {
                 backtracks++;
-                dLb[bestVar] = altTarget;
-                dUb[bestVar] = altTarget;
+                dLb[bestVar] = prevLb;
+                dUb[bestVar] = prevUb;
+                if (goUp) {
+                    dUb[bestVar] = Math.min(prevUb, fl);
+                } else {
+                    dLb[bestVar] = Math.max(prevLb, cl);
+                }
                 res = solver.warmStartSolve(curSnap, dLb, dUb, 250, true);
                 stats.simplexIterations.addAndGet(res.iterations);
             }
-            if (res.status != DualSimplexSolver.LpStatus.OPTIMAL) {
+            if (res.status != DualSimplexSolver.LpStatus.OPTIMAL || res.primalValues == null) {
                 break;
             }
             curX = res.primalValues;
             curSnap = res.basis;
         }
 
-        // Try final rounding on curX
         double[] rounded = tryRounding(presolved, original, map, curX, dLb, dUb, config);
         restoreSolver(solver, savedRows, snap, nodeLb, nodeUb);
         return rounded;
@@ -290,6 +403,164 @@ public final class PrimalHeuristics {
                 sol = tryRounding(presolved, original, map, res.primalValues, dLb, dUb, config);
             }
         }
+
+        // Pass 2: Covering-Aware Partition Rounding (when Pass 1 failed and binary covering rows sum x_j >= d exist)
+        if (sol == null) {
+            int[] varToPart = new int[n];
+            Arrays.fill(varToPart, -1);
+            boolean disjoint = true;
+            for (int p = 0; p < partCount; p++) {
+                int[] cols = presolved.rowColIdx[partRows[p]];
+                for (int k = 0; k < cols.length; k++) {
+                    if (varToPart[cols[k]] >= 0) {
+                        disjoint = false;
+                        break;
+                    }
+                    varToPart[cols[k]] = p;
+                }
+                if (!disjoint) break;
+            }
+            if (disjoint) {
+                int[] coverRows = new int[m];
+                int[] coverReq = new int[m];
+                int coverCount = 0;
+                for (int i = 0; i < m; i++) {
+                    if (Double.isInfinite(presolved.rowLhs[i]) || presolved.rowLhs[i] < 1.0 - 1e-9
+                            || !Double.isInfinite(presolved.rowRhs[i])) {
+                        continue;
+                    }
+                    int[] cols = presolved.rowColIdx[i];
+                    double[] vals = presolved.rowVal[i];
+                    if (cols.length < 2) continue;
+                    boolean okCov = true;
+                    for (int k = 0; k < cols.length; k++) {
+                        int j = cols[k];
+                        if (presolved.varType[j] != MipModel.VAR_BINARY || vals[k] < 1.0 - 1e-9 || varToPart[j] < 0) {
+                            okCov = false;
+                            break;
+                        }
+                    }
+                    if (okCov) {
+                        coverRows[coverCount] = i;
+                        coverReq[coverCount] = (int) Math.ceil(presolved.rowLhs[i] - 1e-9);
+                        coverCount++;
+                    }
+                }
+                if (coverCount > 0) {
+                    double[] cLb = Arrays.copyOf(nodeLb, n);
+                    double[] cUb = Arrays.copyOf(nodeUb, n);
+                    boolean[] partDone = new boolean[partCount];
+                    boolean ok2 = true;
+
+                    // Pre-mark any partitioning row that already has a variable fixed to 1
+                    for (int p = 0; p < partCount; p++) {
+                        int[] cols = presolved.rowColIdx[partRows[p]];
+                        for (int k = 0; k < cols.length; k++) {
+                            if (cLb[cols[k]] > 0.5) {
+                                int pick = cols[k];
+                                for (int q = 0; q < cols.length; q++) {
+                                    double v = (cols[q] == pick) ? 1.0 : 0.0;
+                                    cLb[cols[q]] = v;
+                                    cUb[cols[q]] = v;
+                                }
+                                partDone[p] = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Order covering rows by fewest available candidates ascending (tightest first)
+                    for (int a = 0; a < coverCount; a++) {
+                        for (int b = a + 1; b < coverCount; b++) {
+                            if (presolved.rowColIdx[coverRows[b]].length < presolved.rowColIdx[coverRows[a]].length) {
+                                int tr = coverRows[a]; coverRows[a] = coverRows[b]; coverRows[b] = tr;
+                                int tq = coverReq[a]; coverReq[a] = coverReq[b]; coverReq[b] = tq;
+                            }
+                        }
+                    }
+
+                    // Satisfy covering rows first (picking highest-xLp variable in an unassigned partitioning row)
+                    for (int ci = 0; ci < coverCount && ok2; ci++) {
+                        int rCov = coverRows[ci];
+                        int[] covCols = presolved.rowColIdx[rCov];
+                        int have = 0;
+                        for (int k = 0; k < covCols.length; k++) {
+                            if (cLb[covCols[k]] > 0.5) have++;
+                        }
+                        while (have < coverReq[ci]) {
+                            int bestJ = -1;
+                            double bestV = -1.0;
+                            for (int k = 0; k < covCols.length; k++) {
+                                int j = covCols[k];
+                                int pIdx = varToPart[j];
+                                if (!partDone[pIdx] && cUb[j] > 0.5 && xLp[j] > bestV) {
+                                    bestV = xLp[j];
+                                    bestJ = j;
+                                }
+                            }
+                            if (bestJ < 0) {
+                                ok2 = false;
+                                break;
+                            }
+                            int pIdx = varToPart[bestJ];
+                            int[] pCols = presolved.rowColIdx[partRows[pIdx]];
+                            for (int q = 0; q < pCols.length; q++) {
+                                double v = (pCols[q] == bestJ) ? 1.0 : 0.0;
+                                cLb[pCols[q]] = v;
+                                cUb[pCols[q]] = v;
+                            }
+                            partDone[pIdx] = true;
+                            have++;
+                        }
+                    }
+
+                    // Assign remaining unassigned partitioning rows by highest xLp
+                    for (int p = 0; p < partCount && ok2; p++) {
+                        if (partDone[p]) continue;
+                        int[] cols = presolved.rowColIdx[partRows[p]];
+                        int bestCol = -1;
+                        double bestVal = -1.0;
+                        for (int k = 0; k < cols.length; k++) {
+                            int j = cols[k];
+                            if (cUb[j] > 0.5 && xLp[j] > bestVal) {
+                                bestVal = xLp[j];
+                                bestCol = j;
+                            }
+                        }
+                        if (bestCol < 0) {
+                            ok2 = false;
+                            break;
+                        }
+                        for (int k = 0; k < cols.length; k++) {
+                            double v = (cols[k] == bestCol) ? 1.0 : 0.0;
+                            cLb[cols[k]] = v;
+                            cUb[cols[k]] = v;
+                        }
+                        partDone[p] = true;
+                    }
+
+                    if (ok2) {
+                        DualSimplexSolver.LpResult res2 = solver.warmStartSolve(snap, cLb, cUb, 500, false);
+                        stats.simplexIterations.addAndGet(res2.iterations);
+                        if (res2.status != DualSimplexSolver.LpStatus.OPTIMAL && solver.getNumRows() > presolved.numRows) {
+                            // Retry on cut-free presolved LP (e.g. if Orbitope/symmetry cuts rejected a valid original assignment)
+                            DualSimplexSolver cleanSolver = new DualSimplexSolver(presolved, config);
+                            res2 = cleanSolver.warmStartSolve(null, cLb, cUb, 500, false);
+                            stats.simplexIterations.addAndGet(res2.iterations);
+                        }
+                        if (res2.status == DualSimplexSolver.LpStatus.OPTIMAL && res2.primalValues != null) {
+                            double[] origCand = map.unmapSolution(res2.primalValues);
+                            original.snapIntegers(origCand);
+                            if (original.verifyFeasibility(origCand, config)) {
+                                sol = origCand;
+                            } else {
+                                sol = tryRounding(presolved, original, map, res2.primalValues, cLb, cUb, config);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         restoreSolver(solver, savedRows, snap, nodeLb, nodeUb);
         return sol;
     }
@@ -324,7 +595,15 @@ public final class PrimalHeuristics {
         Arrays.fill(prevRounded, Double.NaN);
         Random rng = new Random(42L);
 
-        for (int iter = 0; iter < 10; iter++) {
+        // Precompute normalized original objective for Objective-Blended Feasibility Pump (FP 2.0)
+        double objNorm = 0.0;
+        for (int j = 0; j < n; j++) {
+            objNorm += presolved.obj[j] * presolved.obj[j];
+        }
+        objNorm = Math.sqrt(objNorm);
+        double alpha = (objNorm > 1e-9) ? 0.5 : 0.0;
+
+        for (int iter = 0; iter < 20; iter++) {
             for (int j = 0; j < n; j++) {
                 if (presolved.varType[j] != MipModel.VAR_CONTINUOUS) {
                     xRounded[j] = clamp(Math.rint(xCur[j]), presolved.lb[j], presolved.ub[j]);
@@ -339,7 +618,7 @@ public final class PrimalHeuristics {
                 return origCand;
             }
 
-            // Detect cycle and perturb most fractional vars
+            // Detect cycle and perturb both binary and general-integer variables
             boolean sameAsPrev = true;
             for (int j = 0; j < n; j++) {
                 if (presolved.varType[j] != MipModel.VAR_CONTINUOUS && Math.abs(xRounded[j] - prevRounded[j]) > 0.5) {
@@ -351,27 +630,38 @@ public final class PrimalHeuristics {
                 for (int j = 0; j < n; j++) {
                     if (presolved.varType[j] == MipModel.VAR_BINARY && rng.nextDouble() < 0.25) {
                         xRounded[j] = 1.0 - xRounded[j];
+                    } else if (presolved.varType[j] == MipModel.VAR_INTEGER && rng.nextDouble() < 0.20) {
+                        double delta = rng.nextBoolean() ? 1.0 : -1.0;
+                        xRounded[j] = clamp(xRounded[j] + delta, presolved.lb[j], presolved.ub[j]);
                     }
                 }
             }
             System.arraycopy(xRounded, 0, prevRounded, 0, n);
 
-            // Set L1 objective towards xRounded on binary variables (and close-to-bound integer vars)
+            // Set objective-blended L1 distance towards xRounded on binary AND general-integer vars
+            double oneMinusAlpha = 1.0 - alpha;
             for (int j = 0; j < n; j++) {
+                double l1 = 0.0;
                 if (presolved.varType[j] == MipModel.VAR_BINARY) {
-                    pumpModel.obj[j] = (xRounded[j] < 0.5) ? 1.0 : -1.0;
+                    l1 = (xRounded[j] < 0.5) ? 1.0 : -1.0;
                 } else if (presolved.varType[j] == MipModel.VAR_INTEGER) {
-                    if (xRounded[j] <= presolved.lb[j] + 0.5) pumpModel.obj[j] = 1.0;
-                    else if (xRounded[j] >= presolved.ub[j] - 0.5) pumpModel.obj[j] = -1.0;
-                    else pumpModel.obj[j] = 0.0;
-                } else {
-                    pumpModel.obj[j] = 0.0;
+                    if (xRounded[j] <= presolved.lb[j] + 0.5) {
+                        l1 = 1.0;
+                    } else if (xRounded[j] >= presolved.ub[j] - 0.5) {
+                        l1 = -1.0;
+                    } else {
+                        l1 = (xCur[j] >= xRounded[j]) ? 1.0 : -1.0;
+                    }
                 }
+                double oTerm = (alpha > 1e-6) ? (alpha * presolved.obj[j] / objNorm) : 0.0;
+                pumpModel.obj[j] = oneMinusAlpha * l1 + oTerm;
             }
+            alpha *= 0.78;
+            if (alpha < 0.02) alpha = 0.0;
 
             DualSimplexSolver pumpStep = new DualSimplexSolver(pumpModel, config);
-            DualSimplexSolver.LpResult res = pumpStep.solveInitial(300);
-            if (res.status != DualSimplexSolver.LpStatus.OPTIMAL) {
+            DualSimplexSolver.LpResult res = pumpStep.solveInitial(500);
+            if (res.status != DualSimplexSolver.LpStatus.OPTIMAL || res.primalValues == null) {
                 break;
             }
             xCur = res.primalValues;

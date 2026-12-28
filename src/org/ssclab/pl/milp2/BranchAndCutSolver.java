@@ -3,6 +3,7 @@ package org.ssclab.pl.milp2;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -48,6 +49,7 @@ public final class BranchAndCutSolver {
     private Presolver.PostsolveMap postMap;
     private Presolver.ConflictGraph conflictGraph;
     private Map<Integer, Presolver.VubInfo> vubMap;
+    private List<int[][]> packingOrbitopes = Collections.emptyList();
     private PseudoCostTable pseudoCosts;
     private NodeQueue queue;
     private boolean pureIntegerObjective;
@@ -160,6 +162,7 @@ public final class BranchAndCutSolver {
         this.postMap = pres.postsolveMap;
         this.conflictGraph = pres.conflictGraph;
         this.vubMap = pres.vubMap;
+        this.packingOrbitopes = pres.packingOrbitopes;
         this.pureIntegerObjective = pModel.hasPureIntegerObjective();
         this.singleObjVar = -1;
         this.singleObjCoeff = 0.0;
@@ -282,20 +285,25 @@ public final class BranchAndCutSolver {
         int baseSoft = Math.min(120, Math.max(40, pModel.numRows / 2));
         int softRootCutCap = Math.max(20, (int) Math.round(baseSoft * config.rootCutSoftCapScale));
         int hardRootCutCap = Math.min(config.maxHardRootCuts, Math.max(softRootCutCap, (pModel.numRows * 3) / 2));
+        int extRootCutCap = config.enableDynamicAdaptation
+                ? Math.min(1500, Math.max(hardRootCutCap, pModel.numRows * 2))
+                : hardRootCutCap;
         if (config.enableCuts && pRoot.basis != null && pModel.numRows > 0 && pModel.hasIntegerOrBinaryVars()) {
-            CutManager rootCutMgr = new CutManager(pModel, config, conflictGraph, vubMap, stats);
+            CutManager rootCutMgr = new CutManager(pModel, config, conflictGraph, vubMap, stats, packingOrbitopes);
             double prevObj = pRoot.objVal;
             int stallCount = 0;
             boolean lastRoundStrong = false;
+            boolean lastRoundVeryStrong = false;
 
             int maxRootRounds = config.enableDynamicAdaptation
-                    ? Math.max(config.maxCutRoundsRoot, 30)
+                    ? Math.max(config.maxCutRoundsRoot, 50)
                     : config.maxCutRoundsRoot;
             for (int round = 0; round < maxRootRounds; round++) {
                 boolean pastProfileRounds = (round >= config.maxCutRoundsRoot);
+                int curHardCap = lastRoundVeryStrong ? extRootCutCap : hardRootCutCap;
                 if (pRoot.objVal >= globalCutoff - 1e-9
                         || stats.lpSolves.get() >= config.maxSimplexes
-                        || rootCuts.size() >= hardRootCutCap
+                        || rootCuts.size() >= curHardCap
                         || (rootCuts.size() >= softRootCutCap && !lastRoundStrong)
                         || (pastProfileRounds && !lastRoundStrong)) {
                     break;
@@ -314,7 +322,7 @@ public final class BranchAndCutSolver {
                 if (newCuts.isEmpty()) {
                     break;
                 }
-                int activeCap = (rootCuts.size() < softRootCutCap || lastRoundStrong) ? hardRootCutCap : softRootCutCap;
+                int activeCap = (rootCuts.size() < softRootCutCap || lastRoundStrong) ? curHardCap : softRootCutCap;
                 int remainingBudget = activeCap - rootCuts.size();
                 if (newCuts.size() > remainingBudget) {
                     newCuts = new ArrayList<>(newCuts.subList(0, remainingBudget));
@@ -379,6 +387,7 @@ public final class BranchAndCutSolver {
 
                 double delta = pRoot.objVal - prevObj;
                 lastRoundStrong = delta >= 1e-4 * (1.0 + Math.abs(prevObj));
+                lastRoundVeryStrong = delta >= 1e-3 * (1.0 + Math.abs(prevObj));
                 if (rootCuts.size() >= softRootCutCap && !lastRoundStrong) {
                     break;
                 }
@@ -437,7 +446,7 @@ public final class BranchAndCutSolver {
         // propagate the tighter cutoff bound and run a short post-incumbent cut & dive pass!
         if (incumbentValues != null && singleObjVar >= 0 && pRoot.objVal < globalCutoff - 1e-9) {
             CutManager postCutMgr = (config.enableCuts && pModel.numRows > 0 && pModel.hasIntegerOrBinaryVars())
-                    ? new CutManager(pModel, config, conflictGraph, vubMap, stats)
+                    ? new CutManager(pModel, config, conflictGraph, vubMap, stats, packingOrbitopes)
                     : null;
             for (int outer = 0; outer < 3; outer++) {
                 if (!applyObjectiveCutoffToBounds(pModel, rootLb, rootUb)) {
@@ -540,9 +549,11 @@ public final class BranchAndCutSolver {
                     lhs += c.vals[k] * xFinal[c.cols[k]];
                 }
                 double slack = c.rhs - lhs;
-                double tolKeep = (c.cols.length <= 12)
-                        ? 0.05 * (1.0 + Math.abs(c.rhs))
-                        : 1e-3 * (1.0 + Math.abs(c.rhs));
+                double tolKeep = (rootCuts.size() > 250)
+                        ? 1e-4 * (1.0 + Math.abs(c.rhs))
+                        : ((c.cols.length <= 12)
+                                ? 0.05 * (1.0 + Math.abs(c.rhs))
+                                : 1e-3 * (1.0 + Math.abs(c.rhs)));
                 if (slack <= tolKeep) {
                     kept.add(c);
                 }
@@ -705,7 +716,7 @@ public final class BranchAndCutSolver {
     private void runWorkerLoop(boolean singleThread) {
         DualSimplexSolver solver = new DualSimplexSolver(treeModel, config);
         CutManager cutMgr = (config.enableCuts && treeModel.numRows > 0 && treeModel.hasIntegerOrBinaryVars())
-                ? new CutManager(treeModel, config, conflictGraph, vubMap, stats)
+                ? new CutManager(treeModel, config, conflictGraph, vubMap, stats, packingOrbitopes)
                 : null;
         int baseTreeRows = solver.getBaseNumRows();
         int n = treeModel.numVars;
@@ -1486,12 +1497,14 @@ public final class BranchAndCutSolver {
         if (!config.enableCuts || baseM.numRows == 0) {
             return false;
         }
-        CutManager gCutMgr = new CutManager(baseM, config, conflictGraph, vubMap, stats);
-        for (int cr = 0; cr < 6; cr++) {
+        CutManager gCutMgr = new CutManager(baseM, config, conflictGraph, vubMap, stats, packingOrbitopes);
+        int gTotalAdded = 0;
+        for (int cr = 0; cr < 24 && gTotalAdded < 400; cr++) {
             List<Cut> newCuts = gCutMgr.separate(gSolver, res.primalValues, gLb, gUb, true);
             if (newCuts.isEmpty()) {
                 break;
             }
+            gTotalAdded += newCuts.size();
             tLp = System.nanoTime();
             DualSimplexSolver.LpResult nextRes = gSolver.addCutsAndReoptimize(newCuts, config.maxLpIterations);
             stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);

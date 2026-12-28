@@ -3,9 +3,12 @@ package org.ssclab.pl.milp2;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * MILP Presolver performing bound tightening (FBBT), fixed variable substitution,
@@ -177,14 +180,25 @@ public final class Presolver {
         public final PostsolveMap postsolveMap;
         public final ConflictGraph conflictGraph;
         public final Map<Integer, VubInfo> vubMap;
+        public final List<int[][]> packingOrbitopes;
 
         public PresolveResult(boolean infeasible, MipModel presolvedModel, PostsolveMap postsolveMap,
                 ConflictGraph conflictGraph, Map<Integer, VubInfo> vubMap) {
+            this(infeasible, presolvedModel, postsolveMap, conflictGraph, vubMap,
+                    Collections.<int[][]>emptyList());
+        }
+
+        public PresolveResult(boolean infeasible, MipModel presolvedModel, PostsolveMap postsolveMap,
+                ConflictGraph conflictGraph, Map<Integer, VubInfo> vubMap,
+                List<int[][]> packingOrbitopes) {
             this.infeasible = infeasible;
             this.presolvedModel = presolvedModel;
             this.postsolveMap = postsolveMap;
             this.conflictGraph = conflictGraph;
             this.vubMap = vubMap;
+            this.packingOrbitopes = (packingOrbitopes != null)
+                    ? packingOrbitopes
+                    : Collections.<int[][]>emptyList();
         }
     }
 
@@ -1058,6 +1072,50 @@ public final class Presolver {
             }
         }
 
+        // 5b. MILP-only Exact GF(2) Parity RREF Fixing (solves linear mod-2 binary equality subsystems)
+        if (isMilp) {
+            double[] offsetBox = new double[] { objOffset };
+            int[] fixBox = new int[] { fixedCount };
+            boolean parityInfeas = applyExactGf2ParityFixing(
+                    n, m, obj, lb, ub, varType, isSemi, protectedVar,
+                    colFixed, fixedVal, rCols, rVals, rLhs, rRhs, rowActive,
+                    pTol, offsetBox, fixBox);
+            objOffset = offsetBox[0];
+            fixedCount = fixBox[0];
+            if (parityInfeas) {
+                stats.presolveTimeNanos.addAndGet(System.nanoTime() - t0);
+                return new PresolveResult(true, null, null, null, null);
+            }
+        }
+
+        // 6. MILP-only Exact Symmetry Breaking (duplicate binary cardinality groups + verified block automorphisms)
+        List<int[][]> rawPackingOrbitopes = Collections.emptyList();
+        if (isMilp) {
+            int activeR = 0;
+            int activeV = 0;
+            for (int i = 0; i < m; i++) {
+                if (rowActive[i]) activeR++;
+            }
+            for (int j = 0; j < n; j++) {
+                if (!colFixed[j]) activeV++;
+            }
+            if (activeR >= 2 && activeR <= 5000 && activeV >= 4 && activeV <= 10000) {
+                double[] offsetBox = new double[] { objOffset };
+                int[] fixBox = new int[] { fixedCount };
+                SymBreakOutcome symOut = applyExactSymmetryBreaking(
+                        n, m, obj, lb, ub, varType, isSemi, protectedVar,
+                        colFixed, fixedVal, rCols, rVals, rLhs, rRhs, rowActive,
+                        pTol, offsetBox, fixBox);
+                objOffset = offsetBox[0];
+                fixedCount = fixBox[0];
+                if (symOut.infeasible) {
+                    stats.presolveTimeNanos.addAndGet(System.nanoTime() - t0);
+                    return new PresolveResult(true, null, null, null, null);
+                }
+                rawPackingOrbitopes = symOut.packingOrbitopes;
+            }
+        }
+
         // Compact remaining non-fixed variables
         int pVars = 0;
         int[] origToPresolved = new int[n];
@@ -1158,13 +1216,977 @@ public final class Presolver {
                 ? extractVubs(presolvedModel)
                 : Collections.<Integer, VubInfo>emptyMap();
 
+        List<int[][]> mappedOrbitopes = Collections.emptyList();
+        if (!rawPackingOrbitopes.isEmpty()) {
+            mappedOrbitopes = new ArrayList<>(rawPackingOrbitopes.size());
+            for (int oi = 0; oi < rawPackingOrbitopes.size(); oi++) {
+                int[][] raw = rawPackingOrbitopes.get(oi);
+                int[][] mapped = new int[raw.length][];
+                for (int r = 0; r < raw.length; r++) {
+                    mapped[r] = new int[raw[r].length];
+                    for (int c = 0; c < raw[r].length; c++) {
+                        int oj = raw[r][c];
+                        mapped[r][c] = (oj >= 0 && oj < n) ? origToPresolved[oj] : -1;
+                    }
+                }
+                mappedOrbitopes.add(mapped);
+            }
+        }
+
         stats.presolveRowsAfter = pRows;
         stats.presolveColsAfter = pVars;
         stats.presolveFixedVars = fixedCount;
         stats.presolveBoundTightenings = tightenCount;
         stats.presolveTimeNanos.addAndGet(System.nanoTime() - t0);
 
-        return new PresolveResult(false, presolvedModel, postMap, conflictGraph, vubMap);
+        return new PresolveResult(false, presolvedModel, postMap, conflictGraph, vubMap, mappedOrbitopes);
+    }
+
+    private static final class SymBreakOutcome {
+        final boolean infeasible;
+        final List<int[][]> packingOrbitopes;
+
+        SymBreakOutcome(boolean infeasible, List<int[][]> packingOrbitopes) {
+            this.infeasible = infeasible;
+            this.packingOrbitopes = packingOrbitopes;
+        }
+    }
+
+    private static String bndKey(double v) {
+        if (v < -1e20) return "-I";
+        if (v > 1e20) return "+I";
+        long q = Math.round(v * 1e9);
+        if (q == 0L) q = 0L;
+        return Long.toString(q);
+    }
+
+    private static String numKey(double v) {
+        long q = Math.round(v * 1e9);
+        if (q == 0L) q = 0L;
+        return Long.toString(q);
+    }
+
+    /**
+     * Exact GF(2) Full RREF on binary mod-2 equality subsystems:
+     * any active equality row whose odd-coefficient variables are all unprotected 0/1 binaries
+     * and whose other variables are integers with even coefficients yields an exact linear equation
+     * over GF(2). Full RREF detects mod-2 infeasibility (0 == 1) and fixes every uniquely determined
+     * binary variable (x_j == 0 or 1), followed by singleton-equality propagation.
+     */
+    private static boolean applyExactGf2ParityFixing(
+            int n, int m, double[] obj, double[] lb, double[] ub, byte[] varType,
+            boolean[] isSemi, boolean[] protectedVar,
+            boolean[] colFixed, double[] fixedVal,
+            int[][] rCols, double[][] rVals, double[] rLhs, double[] rRhs, boolean[] rowActive,
+            double pTol, double[] offsetBox, int[] fixBox) {
+        final int MAX_EQS = 512;
+        final int MAX_VARS = 512;
+
+        int[] varToLocal = new int[n];
+        Arrays.fill(varToLocal, -1);
+        int[] localToVar = new int[Math.min(n, MAX_VARS)];
+        int nLoc = 0;
+
+        int[] eqRows = new int[Math.min(m, MAX_EQS)];
+        int[] eqRhsPar = new int[eqRows.length];
+        int eqCnt = 0;
+
+        for (int i = 0; i < m && eqCnt < MAX_EQS; i++) {
+            if (!rowActive[i]) continue;
+            if (Double.isInfinite(rLhs[i]) || Double.isInfinite(rRhs[i])
+                    || Math.abs(rRhs[i] - rLhs[i]) > 1e-9) {
+                continue;
+            }
+            double b = 0.5 * (rLhs[i] + rRhs[i]);
+            if (Math.abs(b) > 1e12 || Math.abs(b - Math.rint(b)) > 1e-9) {
+                continue;
+            }
+            int[] cols = rCols[i];
+            double[] vals = rVals[i];
+            if (cols.length == 0 || cols.length > 200) continue;
+
+            boolean ok = true;
+            int oddCnt = 0;
+            int newVars = 0;
+            for (int k = 0; k < cols.length; k++) {
+                int j = cols[k];
+                if (colFixed[j]) continue;
+                double a = vals[k];
+                if (varType[j] == MipModel.VAR_CONTINUOUS
+                        || Math.abs(a) > 1e12 || Math.abs(a - Math.rint(a)) > 1e-9) {
+                    ok = false;
+                    break;
+                }
+                long ai = Math.round(a);
+                if ((ai & 1L) != 0L) {
+                    if (varType[j] != MipModel.VAR_BINARY || isSemi[j] || protectedVar[j]
+                            || lb[j] < -1e-9 || ub[j] > 1.0 + 1e-9 || (ub[j] - lb[j]) < 0.5) {
+                        ok = false;
+                        break;
+                    }
+                    oddCnt++;
+                    if (varToLocal[j] < 0) {
+                        newVars++;
+                    }
+                }
+            }
+            if (!ok) continue;
+            int rPar = (int) (Math.round(b) & 1L);
+            if (oddCnt == 0) {
+                if (rPar == 1) {
+                    return true; // 0 == 1 (mod 2) -> exact infeasibility
+                }
+                continue;
+            }
+            if (nLoc + newVars > localToVar.length) {
+                continue;
+            }
+            for (int k = 0; k < cols.length; k++) {
+                int j = cols[k];
+                if (colFixed[j]) continue;
+                long ai = Math.round(vals[k]);
+                if ((ai & 1L) != 0L && varToLocal[j] < 0) {
+                    varToLocal[j] = nLoc;
+                    localToVar[nLoc++] = j;
+                }
+            }
+            eqRows[eqCnt] = i;
+            eqRhsPar[eqCnt] = rPar;
+            eqCnt++;
+        }
+
+        if (eqCnt == 0 || nLoc == 0) {
+            return false;
+        }
+
+        int words = (nLoc + 63) >>> 6;
+        long[][] mat = new long[eqCnt][words];
+        int[] rhs = new int[eqCnt];
+        for (int r = 0; r < eqCnt; r++) {
+            int i = eqRows[r];
+            int[] cols = rCols[i];
+            double[] vals = rVals[i];
+            for (int k = 0; k < cols.length; k++) {
+                int j = cols[k];
+                if (colFixed[j]) continue;
+                long ai = Math.round(vals[k]);
+                if ((ai & 1L) != 0L) {
+                    int lv = varToLocal[j];
+                    mat[r][lv >>> 6] ^= (1L << (lv & 63));
+                }
+            }
+            rhs[r] = eqRhsPar[r];
+        }
+
+        // Full GF(2) Reduced Row Echelon Form (forward + backward elimination)
+        int pivRow = 0;
+        for (int col = 0; col < nLoc && pivRow < eqCnt; col++) {
+            int wIdx = col >>> 6;
+            long mask = 1L << (col & 63);
+            int sel = -1;
+            for (int r = pivRow; r < eqCnt; r++) {
+                if ((mat[r][wIdx] & mask) != 0L) {
+                    sel = r;
+                    break;
+                }
+            }
+            if (sel < 0) continue;
+            if (sel != pivRow) {
+                long[] tmpRow = mat[pivRow];
+                mat[pivRow] = mat[sel];
+                mat[sel] = tmpRow;
+                int tmpRhs = rhs[pivRow];
+                rhs[pivRow] = rhs[sel];
+                rhs[sel] = tmpRhs;
+            }
+            long[] pRow = mat[pivRow];
+            int pRhs = rhs[pivRow];
+            // Eliminate col from EVERY other row (both above and below -> true RREF!)
+            for (int r = 0; r < eqCnt; r++) {
+                if (r != pivRow && (mat[r][wIdx] & mask) != 0L) {
+                    long[] cur = mat[r];
+                    for (int w = 0; w < words; w++) {
+                        cur[w] ^= pRow[w];
+                    }
+                    rhs[r] ^= pRhs;
+                }
+            }
+            pivRow++;
+        }
+
+        // Check infeasibility and extract exact singleton fixings
+        boolean fixedAny = false;
+        for (int r = 0; r < eqCnt; r++) {
+            int pop = 0;
+            int singleLv = -1;
+            long[] row = mat[r];
+            for (int w = 0; w < words; w++) {
+                long bits = row[w];
+                if (bits != 0L) {
+                    int c = Long.bitCount(bits);
+                    pop += c;
+                    if (pop == 1) {
+                        singleLv = (w << 6) + Long.numberOfTrailingZeros(bits);
+                    } else if (pop > 1) {
+                        break;
+                    }
+                }
+            }
+            if (pop == 0) {
+                if (rhs[r] == 1) {
+                    return true; // 0 == 1 (mod 2) -> exact infeasibility
+                }
+            } else if (pop == 1) {
+                int j = localToVar[singleLv];
+                double fv = (rhs[r] == 1) ? 1.0 : 0.0;
+                if (!colFixed[j]) {
+                    lb[j] = fv;
+                    ub[j] = fv;
+                    colFixed[j] = true;
+                    fixedVal[j] = fv;
+                    offsetBox[0] += obj[j] * fv;
+                    obj[j] = 0.0;
+                    fixBox[0]++;
+                    fixedAny = true;
+                } else if (Math.abs(fixedVal[j] - fv) > pTol) {
+                    return true;
+                }
+            }
+        }
+
+        if (!fixedAny) {
+            return false;
+        }
+        if (!stripFixedVarsFromRows(m, colFixed, fixedVal, rCols, rVals, rLhs, rRhs, rowActive, pTol)) {
+            return true;
+        }
+
+        // Quick singleton-equality cascade (e.g. -2*y = const after fixing all x in parity rows)
+        for (int pass = 0; pass < 4; pass++) {
+            boolean prog = false;
+            for (int i = 0; i < m; i++) {
+                if (!rowActive[i]) continue;
+                int[] cols = rCols[i];
+                if (cols.length != 1) continue;
+                if (Double.isInfinite(rLhs[i]) || Double.isInfinite(rRhs[i])
+                        || Math.abs(rRhs[i] - rLhs[i]) > 1e-9) {
+                    continue;
+                }
+                int j = cols[0];
+                double a = rVals[i][0];
+                if (Math.abs(a) <= 1e-12) continue;
+                double val = 0.5 * (rLhs[i] + rRhs[i]) / a;
+                if (varType[j] != MipModel.VAR_CONTINUOUS) {
+                    double rv = Math.rint(val);
+                    if (Math.abs(val - rv) > 1e-6) {
+                        return true;
+                    }
+                    val = rv;
+                }
+                if (val < lb[j] - pTol || val > ub[j] + pTol) {
+                    return true;
+                }
+                if (!colFixed[j] && !isSemi[j] && !protectedVar[j]) {
+                    lb[j] = val;
+                    ub[j] = val;
+                    colFixed[j] = true;
+                    fixedVal[j] = val;
+                    offsetBox[0] += obj[j] * val;
+                    obj[j] = 0.0;
+                    fixBox[0]++;
+                    rowActive[i] = false;
+                    prog = true;
+                }
+            }
+            if (!prog) break;
+            if (!stripFixedVarsFromRows(m, colFixed, fixedVal, rCols, rVals, rLhs, rRhs, rowActive, pTol)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean stripFixedVarsFromRows(int m, boolean[] colFixed, double[] fixedVal,
+            int[][] rCols, double[][] rVals, double[] rLhs, double[] rRhs, boolean[] rowActive, double pTol) {
+        for (int i = 0; i < m; i++) {
+            if (!rowActive[i]) continue;
+            int[] cols = rCols[i];
+            double[] vals = rVals[i];
+            int keep = 0;
+            boolean anyFixed = false;
+            for (int k = 0; k < cols.length; k++) {
+                if (colFixed[cols[k]]) {
+                    anyFixed = true;
+                } else {
+                    keep++;
+                }
+            }
+            if (!anyFixed) continue;
+            double shift = 0.0;
+            int[] newCols = new int[keep];
+            double[] newVals = new double[keep];
+            int p = 0;
+            for (int k = 0; k < cols.length; k++) {
+                int j = cols[k];
+                double a = vals[k];
+                if (colFixed[j]) {
+                    shift += a * fixedVal[j];
+                } else {
+                    newCols[p] = j;
+                    newVals[p] = a;
+                    p++;
+                }
+            }
+            if (!Double.isInfinite(rLhs[i])) rLhs[i] -= shift;
+            if (!Double.isInfinite(rRhs[i])) rRhs[i] -= shift;
+            rCols[i] = newCols;
+            rVals[i] = newVals;
+            if (keep == 0) {
+                if ((!Double.isInfinite(rLhs[i]) && rLhs[i] > pTol)
+                        || (!Double.isInfinite(rRhs[i]) && rRhs[i] < -pTol)) {
+                    return false;
+                }
+                rowActive[i] = false;
+            }
+        }
+        return true;
+    }
+
+    private static SymBreakOutcome applyExactSymmetryBreaking(
+            int n, int m, double[] obj, double[] lb, double[] ub, byte[] varType,
+            boolean[] isSemi, boolean[] protectedVar,
+            boolean[] colFixed, double[] fixedVal,
+            int[][] rCols, double[][] rVals, double[] rLhs, double[] rRhs, boolean[] rowActive,
+            double pTol, double[] offsetBox, int[] fixBox) {
+
+        // Build column incidence lists (rowIdx -> coeff) for active rows
+        @SuppressWarnings("unchecked")
+        List<int[]>[] colRowIdx = new List[n];
+        @SuppressWarnings("unchecked")
+        List<Double>[] colRowVal = new List[n];
+        for (int j = 0; j < n; j++) {
+            colRowIdx[j] = new ArrayList<>();
+            colRowVal[j] = new ArrayList<>();
+        }
+        for (int i = 0; i < m; i++) {
+            if (!rowActive[i]) continue;
+            int[] cols = rCols[i];
+            double[] vals = rVals[i];
+            for (int k = 0; k < cols.length; k++) {
+                int j = cols[k];
+                colRowIdx[j].add(new int[] { i });
+                colRowVal[j].add(vals[k]);
+            }
+        }
+
+        // 6a. Exact Duplicate Binary Cardinality Row Fixing:
+        // If an active equality row sum_{j in S} x_j = d consists solely of exact duplicate binary columns
+        // (same obj, lb=0, ub=1, and identical (row, coeff) incidences across all active rows), fix x_{0..d-1}=1, x_{d..}=0.
+        boolean fixedAny6a = false;
+        for (int i = 0; i < m; i++) {
+            if (!rowActive[i]) continue;
+            if (Double.isInfinite(rLhs[i]) || Double.isInfinite(rRhs[i]) || Math.abs(rRhs[i] - rLhs[i]) > 1e-11) {
+                continue;
+            }
+            int[] cols = rCols[i];
+            double[] vals = rVals[i];
+            int len = cols.length;
+            if (len < 2) continue;
+            double dRaw = 0.5 * (rLhs[i] + rRhs[i]);
+            int d = (int) Math.rint(dRaw);
+            if (Math.abs(dRaw - d) > 1e-9 || d < 0 || d > len) continue;
+
+            boolean allUnitBin = true;
+            for (int k = 0; k < len; k++) {
+                int j = cols[k];
+                if (colFixed[j] || protectedVar[j] || isSemi[j]
+                        || varType[j] != MipModel.VAR_BINARY
+                        || lb[j] < -1e-9 || ub[j] > 1.0 + 1e-9 || ub[j] - lb[j] < 0.5
+                        || Math.abs(vals[k] - 1.0) > 1e-11) {
+                    allUnitBin = false;
+                    break;
+                }
+            }
+            if (!allUnitBin) continue;
+
+            // Verify every column in cols[1..len-1] is an EXACT duplicate of cols[0]
+            int ref = cols[0];
+            int refDeg = colRowIdx[ref].size();
+            boolean allExactDup = true;
+            for (int k = 1; k < len; k++) {
+                int j = cols[k];
+                if (Math.abs(obj[j] - obj[ref]) > 1e-12 || colRowIdx[j].size() != refDeg) {
+                    allExactDup = false;
+                    break;
+                }
+                for (int t = 0; t < refDeg; t++) {
+                    if (colRowIdx[j].get(t)[0] != colRowIdx[ref].get(t)[0]
+                            || Math.abs(colRowVal[j].get(t) - colRowVal[ref].get(t)) > 1e-12) {
+                        allExactDup = false;
+                        break;
+                    }
+                }
+                if (!allExactDup) break;
+            }
+            if (!allExactDup) continue;
+
+            for (int k = 0; k < len; k++) {
+                int j = cols[k];
+                double fv = (k < d) ? 1.0 : 0.0;
+                lb[j] = fv;
+                ub[j] = fv;
+                colFixed[j] = true;
+                fixedVal[j] = fv;
+                offsetBox[0] += obj[j] * fv;
+                obj[j] = 0.0;
+                fixBox[0]++;
+            }
+            rowActive[i] = false;
+            fixedAny6a = true;
+        }
+
+        if (fixedAny6a) {
+            if (!stripFixedVarsFromRows(m, colFixed, fixedVal, rCols, rVals, rLhs, rRhs, rowActive, pTol)) {
+                return new SymBreakOutcome(true, Collections.<int[][]>emptyList());
+            }
+            // Rebuild column incidences cleanly after 6a
+            for (int j = 0; j < n; j++) {
+                colRowIdx[j].clear();
+                colRowVal[j].clear();
+            }
+            for (int i = 0; i < m; i++) {
+                if (!rowActive[i]) continue;
+                int[] cols = rCols[i];
+                double[] vals = rVals[i];
+                for (int k = 0; k < cols.length; k++) {
+                    int j = cols[k];
+                    colRowIdx[j].add(new int[] { i });
+                    colRowVal[j].add(vals[k]);
+                }
+            }
+        }
+
+        // 6b. Exact Multi-Row Symmetric Block Automorphism Detection & Breaking
+        Map<String, List<Integer>> rowGroups = new HashMap<>();
+        for (int i = 0; i < m; i++) {
+            if (!rowActive[i]) continue;
+            int[] cols = rCols[i];
+            double[] vals = rVals[i];
+            if (cols.length < 2 || cols.length > 64) continue;
+            String[] entries = new String[cols.length];
+            for (int k = 0; k < cols.length; k++) {
+                int j = cols[k];
+                entries[k] = numKey(vals[k]) + "|" + varType[j] + "|" + bndKey(lb[j]) + "|"
+                        + bndKey(ub[j]) + "|" + numKey(obj[j]);
+            }
+            Arrays.sort(entries);
+            StringBuilder sb = new StringBuilder(64);
+            sb.append(bndKey(rLhs[i])).append(';').append(bndKey(rRhs[i]));
+            for (int k = 0; k < entries.length; k++) {
+                sb.append(';').append(entries[k]);
+            }
+            String sig = sb.toString();
+            List<Integer> gl = rowGroups.get(sig);
+            if (gl == null) {
+                gl = new ArrayList<>();
+                rowGroups.put(sig, gl);
+            }
+            gl.add(i);
+        }
+
+        List<List<Integer>> candGroups = new ArrayList<>();
+        for (List<Integer> gl : rowGroups.values()) {
+            if (gl.size() >= 2 && gl.size() <= 200) {
+                candGroups.add(gl);
+            }
+        }
+        Collections.sort(candGroups, new Comparator<List<Integer>>() {
+            @Override
+            public int compare(List<Integer> a, List<Integer> b) {
+                int c = Integer.compare(b.size(), a.size());
+                if (c != 0) return c;
+                c = Integer.compare(rCols[b.get(0)].length, rCols[a.get(0)].length);
+                if (c != 0) return c;
+                return Integer.compare(a.get(0), b.get(0));
+            }
+        });
+
+        boolean[] usedVars = new boolean[n];
+        int[] blockOfVar = new int[n];
+        Arrays.fill(blockOfVar, -1);
+        List<int[][]> packingOrbitopes = new ArrayList<>();
+        boolean fixedAny6b = false;
+
+        for (int gi = 0; gi < candGroups.size(); gi++) {
+            List<Integer> rlist = candGroups.get(gi);
+            int K = rlist.size();
+
+            // Count occurrences of each variable in rlist
+            Map<Integer, Integer> varCnt = new HashMap<>();
+            boolean rowsStillActive = true;
+            for (int bk = 0; bk < K; bk++) {
+                int r = rlist.get(bk);
+                if (!rowActive[r]) { rowsStillActive = false; break; }
+                for (int c : rCols[r]) {
+                    Integer prev = varCnt.get(c);
+                    varCnt.put(c, (prev == null) ? 1 : prev + 1);
+                }
+            }
+            if (!rowsStillActive) continue;
+
+            @SuppressWarnings("unchecked")
+            Set<Integer>[] blocksVars = new Set[K];
+            @SuppressWarnings("unchecked")
+            Set<Integer>[] blocksRows = new Set[K];
+            List<Integer> touchedBlockVars = new ArrayList<>();
+            boolean ok = true;
+            for (int bk = 0; bk < K; bk++) {
+                blocksVars[bk] = new HashSet<>();
+                blocksRows[bk] = new HashSet<>();
+                int r = rlist.get(bk);
+                blocksRows[bk].add(r);
+                for (int c : rCols[r]) {
+                    int cnt = varCnt.get(c);
+                    if (cnt == 1) {
+                        if (usedVars[c] || colFixed[c] || protectedVar[c] || isSemi[c]) {
+                            ok = false;
+                            break;
+                        }
+                        blockOfVar[c] = bk;
+                        blocksVars[bk].add(c);
+                        touchedBlockVars.add(c);
+                    } else if (cnt != K) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok || blocksVars[bk].isEmpty()) {
+                    ok = false;
+                    break;
+                }
+            }
+
+            Set<Integer> couplingRows = new HashSet<>();
+            if (ok) {
+                boolean changed = true;
+                while (changed && ok) {
+                    changed = false;
+                    Set<Integer> touchedRows = new HashSet<>();
+                    for (int bk = 0; bk < K; bk++) {
+                        for (int v : blocksVars[bk]) {
+                            List<int[]> inc = colRowIdx[v];
+                            for (int t = 0; t < inc.size(); t++) {
+                                int rr = inc.get(t)[0];
+                                if (rowActive[rr] && !blocksRows[bk].contains(rr) && !couplingRows.contains(rr)) {
+                                    touchedRows.add(rr);
+                                }
+                            }
+                        }
+                    }
+                    for (int rr : touchedRows) {
+                        int hitCnt = 0;
+                        int lastBk = -1;
+                        boolean[] hitSeen = new boolean[K];
+                        for (int c : rCols[rr]) {
+                            int b = blockOfVar[c];
+                            if (b >= 0 && !hitSeen[b]) {
+                                hitSeen[b] = true;
+                                hitCnt++;
+                                lastBk = b;
+                            }
+                        }
+                        if (hitCnt == K) {
+                            couplingRows.add(rr);
+                        } else if (hitCnt == 1) {
+                            int bk = lastBk;
+                            blocksRows[bk].add(rr);
+                            for (int c : rCols[rr]) {
+                                if (blockOfVar[c] < 0) {
+                                    boolean inOther = false;
+                                    List<int[]> incC = colRowIdx[c];
+                                    for (int t = 0; t < incC.size() && !inOther; t++) {
+                                        int r2 = incC.get(t)[0];
+                                        if (r2 == rr || !rowActive[r2]) continue;
+                                        for (int c2 : rCols[r2]) {
+                                            int b2 = blockOfVar[c2];
+                                            if (b2 >= 0 && b2 != bk) {
+                                                inOther = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (!inOther) {
+                                        if (usedVars[c] || colFixed[c] || protectedVar[c] || isSemi[c]) {
+                                            ok = false;
+                                            break;
+                                        }
+                                        blockOfVar[c] = bk;
+                                        blocksVars[bk].add(c);
+                                        touchedBlockVars.add(c);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if (!ok) break;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Check equal block sizes
+            if (ok) {
+                int vSz = blocksVars[0].size();
+                int rSz = blocksRows[0].size();
+                for (int bk = 1; bk < K; bk++) {
+                    if (blocksVars[bk].size() != vSz || blocksRows[bk].size() != rSz) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+
+            // Compute local private-row signatures and align variables across blocks
+            Map<Integer, String> rowSigCache = new HashMap<>();
+            if (ok) {
+                String[] b0RSigs = null;
+                for (int bk = 0; bk < K; bk++) {
+                    String[] rsigs = new String[blocksRows[bk].size()];
+                    int p = 0;
+                    for (int r : blocksRows[bk]) {
+                        String rs = buildLocalRowSig(r, blocksVars[bk], rCols, rVals, rLhs, rRhs, varType, obj);
+                        rowSigCache.put(r, rs);
+                        rsigs[p++] = rs;
+                    }
+                    Arrays.sort(rsigs);
+                    if (bk == 0) {
+                        b0RSigs = rsigs;
+                    } else if (!Arrays.equals(b0RSigs, rsigs)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+
+            @SuppressWarnings("unchecked")
+            Map<String, List<Integer>>[] blockVarMaps = new Map[K];
+            if (ok) {
+                for (int bk = 0; bk < K; bk++) {
+                    Map<String, List<Integer>> vmap = new HashMap<>();
+                    int[] sortedVs = new int[blocksVars[bk].size()];
+                    int sp = 0;
+                    for (int v : blocksVars[bk]) sortedVs[sp++] = v;
+                    Arrays.sort(sortedVs);
+                    for (int v : sortedVs) {
+                        List<String> coupList = new ArrayList<>();
+                        List<String> privList = new ArrayList<>();
+                        List<int[]> incR = colRowIdx[v];
+                        List<Double> incV = colRowVal[v];
+                        for (int t = 0; t < incR.size(); t++) {
+                            int rr = incR.get(t)[0];
+                            double aa = incV.get(t);
+                            if (couplingRows.contains(rr)) {
+                                coupList.add(rr + ":" + numKey(aa));
+                            } else if (blocksRows[bk].contains(rr)) {
+                                privList.add(rowSigCache.get(rr) + ":" + numKey(aa));
+                            }
+                        }
+                        Collections.sort(coupList);
+                        Collections.sort(privList);
+                        StringBuilder vsb = new StringBuilder(64);
+                        vsb.append(varType[v]).append('|').append(bndKey(lb[v])).append('|')
+                                .append(bndKey(ub[v])).append('|').append(numKey(obj[v])).append("|C:");
+                        for (int t = 0; t < coupList.size(); t++) vsb.append(coupList.get(t)).append(',');
+                        vsb.append("|P:");
+                        for (int t = 0; t < privList.size(); t++) vsb.append(privList.get(t)).append(',');
+                        String vsig = vsb.toString();
+                        List<Integer> vl = vmap.get(vsig);
+                        if (vl == null) {
+                            vl = new ArrayList<>();
+                            vmap.put(vsig, vl);
+                        }
+                        vl.add(v);
+                    }
+                    blockVarMaps[bk] = vmap;
+                }
+
+                Map<String, List<Integer>> b0Map = blockVarMaps[0];
+                for (int bk = 1; bk < K && ok; bk++) {
+                    if (blockVarMaps[bk].size() != b0Map.size()) {
+                        ok = false;
+                        break;
+                    }
+                    for (Map.Entry<String, List<Integer>> e : b0Map.entrySet()) {
+                        List<Integer> other = blockVarMaps[bk].get(e.getKey());
+                        if (other == null || other.size() != e.getValue().size()) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // EXACT 1-to-1 bijection verification of every private row, coupling row, obj, lb, ub!
+            if (ok) {
+                Map<String, List<Integer>> b0Map = blockVarMaps[0];
+                for (int bk = 1; bk < K && ok; bk++) {
+                    Map<Integer, Integer> phi = new HashMap<>();
+                    for (Map.Entry<String, List<Integer>> e : b0Map.entrySet()) {
+                        List<Integer> l0 = e.getValue();
+                        List<Integer> lk = blockVarMaps[bk].get(e.getKey());
+                        for (int t = 0; t < l0.size(); t++) {
+                            int v0 = l0.get(t);
+                            int vk = lk.get(t);
+                            if (varType[v0] != varType[vk]
+                                    || Math.abs(obj[v0] - obj[vk]) > 1e-12
+                                    || (Double.isInfinite(lb[v0]) != Double.isInfinite(lb[vk]))
+                                    || (!Double.isInfinite(lb[v0]) && Math.abs(lb[v0] - lb[vk]) > 1e-12)
+                                    || (Double.isInfinite(ub[v0]) != Double.isInfinite(ub[vk]))
+                                    || (!Double.isInfinite(ub[v0]) && Math.abs(ub[v0] - ub[vk]) > 1e-12)) {
+                                ok = false;
+                                break;
+                            }
+                            phi.put(v0, vk);
+                        }
+                        if (!ok) break;
+                    }
+                    if (!ok) break;
+
+                    // Verify every private row of block 0 maps to an identical private row of block bk
+                    String[] expImgs = new String[blocksRows[0].size()];
+                    int ep = 0;
+                    for (int r0 : blocksRows[0]) {
+                        expImgs[ep++] = buildCanonicalRowImage(r0, phi, blocksVars[0], rCols, rVals, rLhs, rRhs);
+                    }
+                    String[] actImgs = new String[blocksRows[bk].size()];
+                    int ap = 0;
+                    for (int rk : blocksRows[bk]) {
+                        actImgs[ap++] = buildCanonicalRowImage(rk, null, null, rCols, rVals, rLhs, rRhs);
+                    }
+                    Arrays.sort(expImgs);
+                    Arrays.sort(actImgs);
+                    if (!Arrays.equals(expImgs, actImgs)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+
+            if (ok) {
+                // Extract aligned binary matrix binMatrix[row][0..K-1] in deterministic sorted order
+                Map<String, List<Integer>> b0Map = blockVarMaps[0];
+                List<String> sortedKeys = new ArrayList<>(b0Map.keySet());
+                Collections.sort(sortedKeys);
+                List<int[]> binMatList = new ArrayList<>();
+                for (int si = 0; si < sortedKeys.size(); si++) {
+                    String sk = sortedKeys.get(si);
+                    List<Integer> l0 = b0Map.get(sk);
+                    for (int pos = 0; pos < l0.size(); pos++) {
+                        int v0 = l0.get(pos);
+                        if (varType[v0] == MipModel.VAR_BINARY && lb[v0] >= -1e-9 && ub[v0] <= 1.0 + 1e-9
+                                && ub[v0] - lb[v0] > 0.5) {
+                            int[] rowVars = new int[K];
+                            for (int bk = 0; bk < K; bk++) {
+                                rowVars[bk] = blockVarMaps[bk].get(sk).get(pos);
+                            }
+                            binMatList.add(rowVars);
+                        }
+                    }
+                }
+
+                if (!binMatList.isEmpty()) {
+                    // Check Case 1: Cardinality equality row sum_{k=0..K-1} x_{r,k} = d (1 <= d <= K-1)
+                    int bestCardMatIdx = -1;
+                    int bestCardRowIdx = -1;
+                    int bestCardD = -1;
+                    double bestCardWeight = -1.0;
+                    double bestCardMidDist = Double.POSITIVE_INFINITY;
+
+                    for (int mi = 0; mi < binMatList.size(); mi++) {
+                        int[] rowVars = binMatList.get(mi);
+                        Set<Integer> vset = new HashSet<>(K * 2);
+                        for (int bk = 0; bk < K; bk++) vset.add(rowVars[bk]);
+                        for (int cr : couplingRows) {
+                            if (!rowActive[cr] || rCols[cr].length != K) continue;
+                            if (Double.isInfinite(rLhs[cr]) || Double.isInfinite(rRhs[cr])
+                                    || Math.abs(rRhs[cr] - rLhs[cr]) > 1e-11) continue;
+                            double dRaw = 0.5 * (rLhs[cr] + rRhs[cr]);
+                            int d = (int) Math.rint(dRaw);
+                            if (Math.abs(dRaw - d) > 1e-9 || d <= 0 || d >= K) continue;
+                            boolean match = true;
+                            for (int t = 0; t < K; t++) {
+                                if (!vset.contains(rCols[cr][t]) || Math.abs(rVals[cr][t] - 1.0) > 1e-11) {
+                                    match = false;
+                                    break;
+                                }
+                            }
+                            if (match) {
+                                // Score by max |coeff| of rowVars[0] in block 0's private rows, tie-break d closest to K/2
+                                double maxW = 0.0;
+                                List<int[]> incR = colRowIdx[rowVars[0]];
+                                List<Double> incV = colRowVal[rowVars[0]];
+                                for (int t = 0; t < incR.size(); t++) {
+                                    if (blocksRows[0].contains(incR.get(t)[0])) {
+                                        double aw = Math.abs(incV.get(t));
+                                        if (aw > maxW) maxW = aw;
+                                    }
+                                }
+                                double midDist = Math.abs(d - 0.5 * K);
+                                if (maxW > bestCardWeight + 1e-9
+                                        || (Math.abs(maxW - bestCardWeight) <= 1e-9 && midDist < bestCardMidDist)) {
+                                    bestCardWeight = maxW;
+                                    bestCardMidDist = midDist;
+                                    bestCardMatIdx = mi;
+                                    bestCardRowIdx = cr;
+                                    bestCardD = d;
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    if (bestCardMatIdx >= 0) {
+                        int[] rowVars = binMatList.get(bestCardMatIdx);
+                        for (int bk = 0; bk < K; bk++) {
+                            int j = rowVars[bk];
+                            double fv = (bk < bestCardD) ? 1.0 : 0.0;
+                            lb[j] = fv;
+                            ub[j] = fv;
+                            colFixed[j] = true;
+                            fixedVal[j] = fv;
+                            offsetBox[0] += obj[j] * fv;
+                            obj[j] = 0.0;
+                            fixBox[0]++;
+                        }
+                        rowActive[bestCardRowIdx] = false;
+                        fixedAny6b = true;
+                        for (int bk = 0; bk < K; bk++) {
+                            for (int v : blocksVars[bk]) usedVars[v] = true;
+                        }
+                    } else {
+                        // Case 2: Packing/Partitioning Orbitope (rows packed by sum_k x_{r,k} <= 1)
+                        List<int[]> packedRows = new ArrayList<>();
+                        for (int mi = 0; mi < binMatList.size(); mi++) {
+                            int[] rowVars = binMatList.get(mi);
+                            Set<Integer> vset = new HashSet<>(K * 2);
+                            for (int bk = 0; bk < K; bk++) vset.add(rowVars[bk]);
+                            boolean isPacked = false;
+                            for (int cr : couplingRows) {
+                                if (!rowActive[cr] || Double.isInfinite(rRhs[cr]) || rRhs[cr] > 1.0 + 1e-9) continue;
+                                int[] cCols = rCols[cr];
+                                double[] cVals = rVals[cr];
+                                if (cCols.length < K) continue;
+                                int foundInRow = 0;
+                                boolean allNonNeg = true;
+                                for (int t = 0; t < cCols.length; t++) {
+                                    int cj = cCols[t];
+                                    double cv = cVals[t];
+                                    if (lb[cj] < -1e-9 || cv < -1e-12) {
+                                        allNonNeg = false;
+                                        break;
+                                    }
+                                    if (vset.contains(cj)) {
+                                        if (cv < 1.0 - 1e-9) {
+                                            allNonNeg = false;
+                                            break;
+                                        }
+                                        foundInRow++;
+                                    }
+                                }
+                                if (allNonNeg && foundInRow == K) {
+                                    isPacked = true;
+                                    break;
+                                }
+                            }
+                            if (isPacked) {
+                                packedRows.add(rowVars);
+                            }
+                        }
+                        if (packedRows.size() >= 2) {
+                            // Upper-triangle zero fixing: x_{i, k} = 0 for 0 <= i < k < K
+                            int mp = packedRows.size();
+                            for (int k = 1; k < K; k++) {
+                                int lim = Math.min(k, mp);
+                                for (int r = 0; r < lim; r++) {
+                                    int j = packedRows.get(r)[k];
+                                    if (!colFixed[j]) {
+                                        lb[j] = 0.0;
+                                        ub[j] = 0.0;
+                                        colFixed[j] = true;
+                                        fixedVal[j] = 0.0;
+                                        obj[j] = 0.0;
+                                        fixBox[0]++;
+                                        fixedAny6b = true;
+                                    }
+                                }
+                            }
+                            int[][] orb = new int[mp][];
+                            for (int r = 0; r < mp; r++) orb[r] = packedRows.get(r);
+                            packingOrbitopes.add(orb);
+                            for (int bk = 0; bk < K; bk++) {
+                                for (int v : blocksVars[bk]) usedVars[v] = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Reset blockOfVar for next candidate group
+            for (int t = 0; t < touchedBlockVars.size(); t++) {
+                blockOfVar[touchedBlockVars.get(t)] = -1;
+            }
+        }
+
+        if (fixedAny6b) {
+            if (!stripFixedVarsFromRows(m, colFixed, fixedVal, rCols, rVals, rLhs, rRhs, rowActive, pTol)) {
+                return new SymBreakOutcome(true, Collections.<int[][]>emptyList());
+            }
+        }
+
+        return new SymBreakOutcome(false, packingOrbitopes);
+    }
+
+    private static String buildLocalRowSig(int r, Set<Integer> blockVars,
+            int[][] rCols, double[][] rVals, double[] rLhs, double[] rRhs, byte[] varType, double[] obj) {
+        int[] cols = rCols[r];
+        double[] vals = rVals[r];
+        List<String> sharedPart = new ArrayList<>();
+        List<String> privPart = new ArrayList<>();
+        for (int p = 0; p < cols.length; p++) {
+            int j = cols[p];
+            if (blockVars.contains(j)) {
+                privPart.add(numKey(vals[p]) + "|" + varType[j] + "|" + numKey(obj[j]));
+            } else {
+                sharedPart.add(j + ":" + numKey(vals[p]));
+            }
+        }
+        Collections.sort(sharedPart);
+        Collections.sort(privPart);
+        StringBuilder sb = new StringBuilder(64);
+        sb.append(bndKey(rLhs[r])).append(';').append(bndKey(rRhs[r])).append(";S:");
+        for (int t = 0; t < sharedPart.size(); t++) sb.append(sharedPart.get(t)).append(',');
+        sb.append(";P:");
+        for (int t = 0; t < privPart.size(); t++) sb.append(privPart.get(t)).append(',');
+        return sb.toString();
+    }
+
+    private static String buildCanonicalRowImage(int r, Map<Integer, Integer> phi, Set<Integer> b0Vars,
+            int[][] rCols, double[][] rVals, double[] rLhs, double[] rRhs) {
+        int[] cols = rCols[r];
+        double[] vals = rVals[r];
+        String[] terms = new String[cols.length];
+        for (int p = 0; p < cols.length; p++) {
+            int j = cols[p];
+            int mapped = (phi != null && b0Vars.contains(j)) ? phi.get(j) : j;
+            terms[p] = mapped + ":" + numKey(vals[p]);
+        }
+        Arrays.sort(terms);
+        StringBuilder sb = new StringBuilder(64);
+        sb.append(bndKey(rLhs[r])).append(';').append(bndKey(rRhs[r]));
+        for (int t = 0; t < terms.length; t++) sb.append(';').append(terms[t]);
+        return sb.toString();
     }
 
     private static ConflictGraph extractConflicts(MipModel model, double tol) {
