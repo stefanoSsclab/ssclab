@@ -46,6 +46,7 @@ public final class SolverConfig {
     public StrategyProfile strategyProfile = StrategyProfile.AUTO;
     public boolean enableDynamicAdaptation = true;
     public boolean extractFeatures = false;
+    public boolean isSubMip = false;
 
     public double rootCutSoftCapScale = 1.0;
     public int maxHardRootCuts = 600;
@@ -62,7 +63,7 @@ public final class SolverConfig {
      * feasibility mode, or the dynamic adaptation flag.
      */
     public void applyProfile(StrategyProfile profile) {
-        if (profile == null || profile == StrategyProfile.AUTO) {
+        if (profile == null || profile == StrategyProfile.AUTO || this.isSubMip) {
             return;
         }
         switch (profile) {
@@ -224,9 +225,23 @@ public final class SolverConfig {
         this.enableStrongBranching = src.enableStrongBranching;
         this.enableRins = src.enableRins;
         this.enableRootProbing = src.enableRootProbing;
+        this.maxCutRoundsRoot = src.maxCutRoundsRoot;
+        this.maxCutRoundsTree = src.maxCutRoundsTree;
+        this.maxCutDepthTree = src.maxCutDepthTree;
+        this.maxCutsPerRoundRoot = src.maxCutsPerRoundRoot;
+        this.maxCutsPerRoundTree = src.maxCutsPerRoundTree;
+        this.minCutEfficacyRoot = src.minCutEfficacyRoot;
+        this.minCutEfficacyTree = src.minCutEfficacyTree;
+        this.maxCutParallelism = src.maxCutParallelism;
+        this.reliabilityThreshold = src.reliabilityThreshold;
+        this.strongBranchCandidatesRoot = src.strongBranchCandidatesRoot;
+        this.strongBranchCandidatesTree = src.strongBranchCandidatesTree;
+        this.strongBranchIterLimit = src.strongBranchIterLimit;
+        this.maxPlungeDepth = src.maxPlungeDepth;
         this.strategyProfile = src.strategyProfile;
         this.enableDynamicAdaptation = src.enableDynamicAdaptation;
         this.extractFeatures = src.extractFeatures;
+        this.isSubMip = src.isSubMip;
         this.rootCutSoftCapScale = src.rootCutSoftCapScale;
         this.maxHardRootCuts = src.maxHardRootCuts;
         this.rinsFirstNode = src.rinsFirstNode;
@@ -242,12 +257,7 @@ public final class SolverConfig {
     }
 
     SolverConfig forRinsSubMip(int subMaxSimplexes) {
-        SolverConfig sub = new SolverConfig(this, 1, false);
-        sub.enableCuts = false;
-        sub.enableStrongBranching = false;
-        sub.enableRins = false;
-        sub.enableRootProbing = false;
-        return new SolverConfig(sub, subMaxSimplexes);
+        return new SolverConfig(this, subMaxSimplexes);
     }
 
     private SolverConfig(SolverConfig src, int overrideMaxSimplexes) {
@@ -271,5 +281,6 @@ public final class SolverConfig {
         this.strategyProfile = StrategyProfile.BALANCED;
         this.enableDynamicAdaptation = false;
         this.extractFeatures = false;
+        this.isSubMip = true;
     }
 }

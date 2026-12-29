@@ -72,6 +72,11 @@ public final class PrimalHeuristics {
                     cand2[j] = clamp(Math.rint(val), nodeLb[j], nodeUb[j]);
                 }
             }
+            if (presolved.isSemicont[j]) {
+                if (cand2[j] < presolved.semiLower[j] - config.primalTol) {
+                    cand2[j] = (cand2[j] >= 0.5 * presolved.semiLower[j]) ? presolved.semiLower[j] : 0.0;
+                }
+            }
         }
         double[] orig2 = map.unmapSolution(cand2);
         original.snapIntegers(orig2);
@@ -161,7 +166,7 @@ public final class PrimalHeuristics {
             int batchCnt = 0;
 
             for (int j = 0; j < n; j++) {
-                if (presolved.varType[j] == MipModel.VAR_CONTINUOUS) {
+                if (presolved.varType[j] == MipModel.VAR_CONTINUOUS || dUb[j] - dLb[j] <= config.intTol) {
                     continue;
                 }
                 double xj = curX[j];
@@ -393,6 +398,12 @@ public final class PrimalHeuristics {
 
         DualSimplexSolver.LpResult res = solver.warmStartSolve(snap, dLb, dUb, 400, false);
         stats.simplexIterations.addAndGet(res.iterations);
+        if ((res.status != DualSimplexSolver.LpStatus.OPTIMAL || res.primalValues == null)
+                && solver.getNumRows() > presolved.numRows) {
+            DualSimplexSolver cleanSolver = new DualSimplexSolver(presolved, config);
+            res = cleanSolver.warmStartSolve(null, dLb, dUb, 400, false);
+            stats.simplexIterations.addAndGet(res.iterations);
+        }
         double[] sol = null;
         if (res.status == DualSimplexSolver.LpStatus.OPTIMAL && res.primalValues != null) {
             double[] origCand = map.unmapSolution(res.primalValues);
@@ -602,6 +613,8 @@ public final class PrimalHeuristics {
         }
         objNorm = Math.sqrt(objNorm);
         double alpha = (objNorm > 1e-9) ? 0.5 : 0.0;
+        DualSimplexSolver pumpStep = new DualSimplexSolver(pumpModel, config);
+        BasisSnapshot lastPumpSnap = null;
 
         for (int iter = 0; iter < 20; iter++) {
             for (int j = 0; j < n; j++) {
@@ -619,11 +632,14 @@ public final class PrimalHeuristics {
             }
 
             // Detect cycle and perturb both binary and general-integer variables
-            boolean sameAsPrev = true;
-            for (int j = 0; j < n; j++) {
-                if (presolved.varType[j] != MipModel.VAR_CONTINUOUS && Math.abs(xRounded[j] - prevRounded[j]) > 0.5) {
-                    sameAsPrev = false;
-                    break;
+            boolean sameAsPrev = (iter > 0);
+            if (sameAsPrev) {
+                for (int j = 0; j < n; j++) {
+                    if (presolved.varType[j] != MipModel.VAR_CONTINUOUS
+                            && (Double.isNaN(prevRounded[j]) || Math.abs(xRounded[j] - prevRounded[j]) > 0.5)) {
+                        sameAsPrev = false;
+                        break;
+                    }
                 }
             }
             if (sameAsPrev) {
@@ -659,11 +675,20 @@ public final class PrimalHeuristics {
             alpha *= 0.78;
             if (alpha < 0.02) alpha = 0.0;
 
-            DualSimplexSolver pumpStep = new DualSimplexSolver(pumpModel, config);
-            DualSimplexSolver.LpResult res = pumpStep.solveInitial(500);
+            pumpStep.updateObjective(pumpModel.obj);
+            DualSimplexSolver.LpResult res = (lastPumpSnap == null)
+                    ? pumpStep.solveInitial(500)
+                    : pumpStep.warmStartSolve(lastPumpSnap, presolved.lb, presolved.ub, 500, false);
             if (res.status != DualSimplexSolver.LpStatus.OPTIMAL || res.primalValues == null) {
-                break;
+                if (lastPumpSnap != null) {
+                    lastPumpSnap = null;
+                    res = pumpStep.solveInitial(500);
+                }
+                if (res.status != DualSimplexSolver.LpStatus.OPTIMAL || res.primalValues == null) {
+                    break;
+                }
             }
+            lastPumpSnap = res.basis;
             xCur = res.primalValues;
         }
         return null;
@@ -677,6 +702,7 @@ public final class PrimalHeuristics {
      */
     public static double[] tryRins(
             MipModel treeModel,
+            MipModel presolvedModel,
             MipModel original,
             Presolver.PostsolveMap postMap,
             double[] xLp,
@@ -690,13 +716,37 @@ public final class PrimalHeuristics {
             return null;
         }
 
+        // If incumbentOrig violates any added root cut (e.g. non-lex incumbent vs orbitope cuts),
+        // fall back to presolvedModel so RINS doesn't start infeasible.
+        MipModel baseModel = treeModel;
+        if (presolvedModel != null && treeModel.numRows > presolvedModel.numRows) {
+            double[] incPresolved = new double[n];
+            for (int j = 0; j < n; j++) {
+                int oi = postMap.presolvedToOrig[j];
+                incPresolved[j] = (oi >= 0 && oi < incumbentOrig.length) ? incumbentOrig[oi] : 0.0;
+            }
+            for (int i = presolvedModel.numRows; i < treeModel.numRows; i++) {
+                int[] cols = treeModel.rowColIdx[i];
+                double[] vals = treeModel.rowVal[i];
+                double act = 0.0;
+                for (int k = 0; k < cols.length; k++) {
+                    act += vals[k] * incPresolved[cols[k]];
+                }
+                if (!Double.isInfinite(treeModel.rowRhs[i])
+                        && act > treeModel.rowRhs[i] + config.feasCheckTol * (1.0 + Math.abs(treeModel.rowRhs[i]))) {
+                    baseModel = presolvedModel;
+                    break;
+                }
+            }
+        }
+
         double[] rinsLb = treeModel.copyLb();
         double[] rinsUb = treeModel.copyUb();
         int totalInts = 0;
         int fixedInts = 0;
 
         for (int j = 0; j < n; j++) {
-            if (treeModel.varType[j] == MipModel.VAR_CONTINUOUS || treeModel.isSemicont[j]) {
+            if (baseModel.varType[j] == MipModel.VAR_CONTINUOUS || baseModel.isSemicont[j]) {
                 continue;
             }
             if (rinsUb[j] - rinsLb[j] <= 1e-6) {
@@ -726,11 +776,11 @@ public final class PrimalHeuristics {
 
         try {
             MipModel subModel = new MipModel(
-                    n, treeModel.numRows, treeModel.maximize, treeModel.obj, treeModel.objOffset,
-                    rinsLb, rinsUb, treeModel.varType,
-                    treeModel.isSemicont, treeModel.semiLower, treeModel.semiUpper,
-                    treeModel.varNames, treeModel.rowColIdx, treeModel.rowVal,
-                    treeModel.rowLhs, treeModel.rowRhs, treeModel.sosConstraints);
+                    n, baseModel.numRows, baseModel.maximize, baseModel.obj, baseModel.objOffset,
+                    rinsLb, rinsUb, baseModel.varType,
+                    baseModel.isSemicont, baseModel.semiLower, baseModel.semiUpper,
+                    baseModel.varNames, baseModel.rowColIdx, baseModel.rowVal,
+                    baseModel.rowLhs, baseModel.rowRhs, baseModel.sosConstraints);
             SolverConfig subCfg = config.forRinsSubMip(150);
             BranchAndCutSolver subSolver = new BranchAndCutSolver(subModel, subCfg);
             BranchAndCutSolver.SolveOutcome out = subSolver.solve();
@@ -741,7 +791,7 @@ public final class PrimalHeuristics {
                     return origCand;
                 }
             }
-        } catch (Throwable ignored) {
+        } catch (Exception ignored) {
             // Heuristic sub-MIP failures must never disrupt the main B&C search
         }
         return null;

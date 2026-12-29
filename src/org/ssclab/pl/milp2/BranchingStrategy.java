@@ -1,8 +1,6 @@
 package org.ssclab.pl.milp2;
 
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 
 /**
@@ -291,7 +289,7 @@ public final class BranchingStrategy {
                 } else {
                     nonImproving++;
                     if (nonImproving >= 4) {
-                        break;
+                        sbEvaluated = maxSbCands;
                     }
                 }
             } else {

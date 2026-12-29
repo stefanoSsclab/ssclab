@@ -61,11 +61,11 @@ public final class BranchAndCutSolver {
     private volatile double incumbentInternalObj = Double.POSITIVE_INFINITY;
     private volatile double globalCutoff = Double.POSITIVE_INFINITY;
     private final AtomicBoolean hitMaxSimplex = new AtomicBoolean(false);
-    private final AtomicBoolean workerError = new AtomicBoolean(false);
     private final AtomicReference<Throwable> workerFailure = new AtomicReference<>(null);
     private final AtomicBoolean rinsRunning = new AtomicBoolean(false);
     private final AtomicBoolean cutoffRecutRunning = new AtomicBoolean(false);
     private final AtomicLong cutoffRecutCount = new AtomicLong(0L);
+    private final AtomicLong lastCutoffCheckedVer = new AtomicLong(-1L);
     private final AtomicBoolean provedOptimalByCutoffRecut = new AtomicBoolean(false);
     private double[] savedRootLb;
     private double[] savedRootUb;
@@ -285,7 +285,8 @@ public final class BranchAndCutSolver {
         int baseSoft = Math.min(120, Math.max(40, pModel.numRows / 2));
         int softRootCutCap = Math.max(20, (int) Math.round(baseSoft * config.rootCutSoftCapScale));
         int hardRootCutCap = Math.min(config.maxHardRootCuts, Math.max(softRootCutCap, (pModel.numRows * 3) / 2));
-        int extRootCutCap = config.enableDynamicAdaptation
+        boolean allowRootExt = config.enableDynamicAdaptation && config.maxCutRoundsRoot >= 20;
+        int extRootCutCap = allowRootExt
                 ? Math.min(1500, Math.max(hardRootCutCap, pModel.numRows * 2))
                 : hardRootCutCap;
         if (config.enableCuts && pRoot.basis != null && pModel.numRows > 0 && pModel.hasIntegerOrBinaryVars()) {
@@ -295,7 +296,7 @@ public final class BranchAndCutSolver {
             boolean lastRoundStrong = false;
             boolean lastRoundVeryStrong = false;
 
-            int maxRootRounds = config.enableDynamicAdaptation
+            int maxRootRounds = allowRootExt
                     ? Math.max(config.maxCutRoundsRoot, 50)
                     : config.maxCutRoundsRoot;
             for (int round = 0; round < maxRootRounds; round++) {
@@ -322,8 +323,7 @@ public final class BranchAndCutSolver {
                 if (newCuts.isEmpty()) {
                     break;
                 }
-                int activeCap = (rootCuts.size() < softRootCutCap || lastRoundStrong) ? curHardCap : softRootCutCap;
-                int remainingBudget = activeCap - rootCuts.size();
+                int remainingBudget = curHardCap - rootCuts.size();
                 if (newCuts.size() > remainingBudget) {
                     newCuts = new ArrayList<>(newCuts.subList(0, remainingBudget));
                 }
@@ -412,7 +412,7 @@ public final class BranchAndCutSolver {
         }
 
         // Root partition rounding, diving & feasibility pump heuristics (+ post-incumbent objective-cutoff re-cuts!)
-        if (config.enableHeuristics && pRoot.objVal < globalCutoff - 1e-9) {
+        if (config.enableHeuristics && !config.isSubMip && pRoot.objVal < globalCutoff - 1e-9) {
             double[] partCand = PrimalHeuristics.tryPartitionRounding(
                     rootSolver, pModel, originalModel, postMap,
                     pRoot.primalValues, rootLb, rootUb, pRoot.basis, config, stats);
@@ -561,9 +561,9 @@ public final class BranchAndCutSolver {
             activeRootCuts = kept;
         }
         this.treeModel = buildTreeModelWithRootCuts(pModel, activeRootCuts);
+        System.arraycopy(rootLb, 0, this.treeModel.lb, 0, rootLb.length);
+        System.arraycopy(rootUb, 0, this.treeModel.ub, 0, rootUb.length);
         this.treeModel.ensureLocksComputed();
-        this.savedRootLb = Arrays.copyOf(rootLb, rootLb.length);
-        this.savedRootUb = Arrays.copyOf(rootUb, rootUb.length);
         this.propColRows = this.treeModel.getColRowsForPropagation(pModel.numRows, 64);
         this.pseudoCosts = new PseudoCostTable(treeModel.numVars);
 
@@ -577,14 +577,22 @@ public final class BranchAndCutSolver {
                 return new SolveOutcome(SolutionType.VUOTUM, relaxedValues, null, stats);
             }
         }
+        // Snapshot global root bounds AFTER root binary probing so cutoff re-cuts preserve probing tightenings
+        this.savedRootLb = Arrays.copyOf(rootLb, rootLb.length);
+        this.savedRootUb = Arrays.copyOf(rootUb, rootUb.length);
 
-        // Create initial branch children from root LP solution (re-syncing LP if probing tightened bounds)
+        // Create initial branch children from root LP solution (re-syncing LP if cuts were purged or bounds tightened)
         DualSimplexSolver treeRootSolver = new DualSimplexSolver(treeModel, config);
         BasisSnapshot rootSnap = (activeRootCuts.isEmpty() || (pRoot.basis != null && pRoot.basis.numRows == treeModel.numRows))
                 ? pRoot.basis
                 : null;
+        boolean treeRootSynced = false;
         if (rootSnap != null || activeRootCuts.size() < rootCuts.size()) {
+            tLp = System.nanoTime();
             DualSimplexSolver.LpResult reRoot = treeRootSolver.warmStartSolve(rootSnap, rootLb, rootUb, config.maxLpIterations, false);
+            stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
+            stats.lpSolves.incrementAndGet();
+            stats.simplexIterations.addAndGet(reRoot.iterations);
             if (reRoot.status == DualSimplexSolver.LpStatus.INFEASIBLE) {
                 if (incumbentValues != null) {
                     stats.bestBound = stats.incumbentObj;
@@ -595,6 +603,7 @@ public final class BranchAndCutSolver {
             if (reRoot.status == DualSimplexSolver.LpStatus.OPTIMAL && reRoot.primalValues != null) {
                 pRoot = reRoot;
                 rootSnap = reRoot.basis;
+                treeRootSynced = (rootSnap != null);
                 if (pRoot.objVal >= globalCutoff - 1e-9 && incumbentValues != null) {
                     stats.bestBound = stats.incumbentObj;
                     SolutionType st = config.justTakeFeasible ? SolutionType.FEASIBLE : SolutionType.OPTIMUM;
@@ -604,7 +613,7 @@ public final class BranchAndCutSolver {
         }
 
         BranchingStrategy.BranchDecision rootDec = BranchingStrategy.selectBranch(
-                treeModel, (rootSnap != null ? treeRootSolver : null), pseudoCosts,
+                treeModel, (treeRootSynced ? treeRootSolver : null), pseudoCosts,
                 pRoot.primalValues, rootLb, rootUb, pRoot.objVal, globalCutoff, 0, config, stats);
 
         if (rootDec == null) {
@@ -636,9 +645,8 @@ public final class BranchAndCutSolver {
 
         // 6. Execute Branch-and-Cut search (single-threaded or parallel worker pool)
         if (config.numThreads <= 1) {
-            runWorkerLoop(true);
-        } 
-        else {
+            runWorkerLoop();
+        } else {
             int workers = Math.min(config.numThreads, 64);
             ExecutorService pool = Executors.newFixedThreadPool(workers);
             CountDownLatch latch = new CountDownLatch(workers);
@@ -648,10 +656,9 @@ public final class BranchAndCutSolver {
                         @Override
                         public void run() {
                             try {
-                                runWorkerLoop(false);
+                                runWorkerLoop();
                             } catch (Throwable t) {
                                 workerFailure.compareAndSet(null, t);
-                                workerError.set(true);
                                 if (t instanceof OutOfMemoryError) {
                                     queue.clearOnAbort();
                                 } else {
@@ -667,7 +674,6 @@ public final class BranchAndCutSolver {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 workerFailure.compareAndSet(null, new RuntimeException("Branch-and-Cut interrupted", e));
-                workerError.set(true);
                 queue.requestStop();
             } finally {
                 pool.shutdownNow();
@@ -713,7 +719,7 @@ public final class BranchAndCutSolver {
         return new SolveOutcome(SolutionType.VUOTUM, relaxedValues, null, stats);
     }
 
-    private void runWorkerLoop(boolean singleThread) {
+    private void runWorkerLoop() {
         DualSimplexSolver solver = new DualSimplexSolver(treeModel, config);
         CutManager cutMgr = (config.enableCuts && treeModel.numRows > 0 && treeModel.hasIntegerOrBinaryVars())
                 ? new CutManager(treeModel, config, conflictGraph, vubMap, stats, packingOrbitopes)
@@ -737,7 +743,6 @@ public final class BranchAndCutSolver {
         int treeCutLowStreak = 0;
 
         long lastSeenIncVer = incumbentVersion.get();
-        long lastCutoffCheckedVer = lastSeenIncVer;
         long roundingMaskNoInc = Math.max(0L, config.roundingInitialMaskNoInc);
         long roundingMaskWithInc = Math.max(0L, config.roundingInitialMaskWithInc);
         int roundingMisses = 0;
@@ -806,6 +811,9 @@ public final class BranchAndCutSolver {
                     stats.simplexIterations.addAndGet(res.iterations);
                     stats.nodesExplored.incrementAndGet();
                     localNodeCount++;
+                    if ((localNodeCount & 1023L) == 0L) {
+                        queue.maybeRefreshHeapPressure();
+                    }
 
                     // Retry once from a clean all-logical basis if warm-start hit numerical trouble or Bland stall
                     if (res.status != DualSimplexSolver.LpStatus.OPTIMAL
@@ -850,6 +858,10 @@ public final class BranchAndCutSolver {
                         continue;
                     }
 
+                    // Preserve base-row warm-start snapshot before any tree-local cuts resize the solver
+                    BasisSnapshot preCutBasis = res.basis;
+                    boolean solverSyncedForSb = (res.basis != null);
+
                     // Optional shallow-depth tree cuts (with Level B EMA adaptation when enabled)
                     if (cutMgr != null && res.basis != null && config.maxCutRoundsTree > 0) {
                         boolean tryTreeCuts = adaptive
@@ -865,6 +877,7 @@ public final class BranchAndCutSolver {
                                 if (nodeCuts.isEmpty()) {
                                     break;
                                 }
+                                int preRoundRows = solver.getNumRows();
                                 tLp = System.nanoTime();
                                 DualSimplexSolver.LpResult cutRes = solver.addCutsAndReoptimize(nodeCuts, config.maxLpIterations);
                                 stats.lpTimeNanos.addAndGet(System.nanoTime() - tLp);
@@ -878,9 +891,12 @@ public final class BranchAndCutSolver {
                                     break;
                                 }
                                 if (cutRes.status != DualSimplexSolver.LpStatus.OPTIMAL) {
+                                    solver.truncateCuts(preRoundRows);
+                                    solverSyncedForSb = false;
                                     break;
                                 }
                                 res = cutRes;
+                                solverSyncedForSb = (res.basis != null);
                                 if (res.objVal >= globalCutoff - 1e-9) {
                                     stats.nodesPrunedByBound.incrementAndGet();
                                     prunedByCuts = true;
@@ -971,6 +987,7 @@ public final class BranchAndCutSolver {
                         }
                         if (adaptive) {
                             if (improved) {
+                                lastSeenIncVer = incumbentVersion.get();
                                 roundingMisses = 0;
                                 if (hasInc) {
                                     roundingMaskWithInc = Math.max(1L, roundingMaskWithInc >> 1);
@@ -996,15 +1013,18 @@ public final class BranchAndCutSolver {
                     if (singleObjVar >= 0 && incumbentValues != null && savedRootLb != null
                             && !queue.isStopRequested() && cutoffRecutCount.get() < 6) {
                         long curVer = incumbentVersion.get();
-                        if (curVer != lastCutoffCheckedVer && cutoffRecutRunning.compareAndSet(false, true)) {
+                        long prevChecked = lastCutoffCheckedVer.get();
+                        if (curVer > prevChecked && cutoffRecutRunning.compareAndSet(false, true)) {
                             try {
-                                lastCutoffCheckedVer = curVer;
-                                cutoffRecutCount.incrementAndGet();
-                                if (tryProveOptimalViaGlobalCutoffCuts()) {
-                                    provedOptimalByCutoffRecut.set(true);
-                                    queue.requestStop();
-                                    current = null;
-                                    break;
+                                if (curVer > lastCutoffCheckedVer.get() && cutoffRecutCount.get() < 6) {
+                                    lastCutoffCheckedVer.set(curVer);
+                                    cutoffRecutCount.incrementAndGet();
+                                    if (tryProveOptimalViaGlobalCutoffCuts()) {
+                                        provedOptimalByCutoffRecut.set(true);
+                                        queue.requestStop();
+                                        current = null;
+                                        break;
+                                    }
                                 }
                             } finally {
                                 cutoffRecutRunning.set(false);
@@ -1017,14 +1037,17 @@ public final class BranchAndCutSolver {
                             && res.objVal < globalCutoff - 1e-4) {
                         long explored = stats.nodesExplored.get();
                         long target = nextRinsNode.get();
-                        long backoff = Math.max(2L, config.rinsBackoffFactor);
-                        long nextTarget = (target > Long.MAX_VALUE / backoff) ? Long.MAX_VALUE : target * backoff;
-                        if (explored >= target && nextRinsNode.compareAndSet(target, nextTarget)) {
-                            if (rinsRunning.compareAndSet(false, true)) {
-                                try {
+                        if (explored >= target && rinsRunning.compareAndSet(false, true)) {
+                            try {
+                                long curTarget = nextRinsNode.get();
+                                if (explored >= curTarget) {
+                                    long backoff = Math.max(2L, config.rinsBackoffFactor);
+                                    long nextTarget = (curTarget > Long.MAX_VALUE / backoff) ? Long.MAX_VALUE : curTarget * backoff;
+                                    nextRinsNode.compareAndSet(curTarget, nextTarget);
                                     double[] incSnap = incumbentValues;
                                     double[] rinsCand = PrimalHeuristics.tryRins(
-                                            treeModel, originalModel, postMap, res.primalValues, incSnap, config);
+                                            treeModel, presolvedModelRef, originalModel, postMap,
+                                            res.primalValues, incSnap, config);
                                     if (rinsCand != null) {
                                         tryUpdateIncumbent(rinsCand, true);
                                         if (res.objVal >= globalCutoff - 1e-9 || queue.isStopRequested()) {
@@ -1032,15 +1055,15 @@ public final class BranchAndCutSolver {
                                             continue;
                                         }
                                     }
-                                } finally {
-                                    rinsRunning.set(false);
                                 }
+                            } finally {
+                                rinsRunning.set(false);
                             }
                         }
                     }
 
                     // Reduced-cost variable fixing (when incumbent exists and LP basis/duals are exact)
-                    if (incumbentValues != null && res.basis != null && res.reducedCosts != null) {
+                    if (solverSyncedForSb && incumbentValues != null && res.basis != null && res.reducedCosts != null) {
                         int rcFixed = propagator.applyReducedCostFixing(
                                 res.objVal, globalCutoff, res.reducedCosts, res.basis.varStatus,
                                 workLb, workUb, currentBounds);
@@ -1062,9 +1085,9 @@ public final class BranchAndCutSolver {
                                 }
                             }
                             if (lpViolated) {
-                                current = new SearchNode(currentBounds, res.basis, res.objVal, res.objVal,
+                                current = new SearchNode(currentBounds, preCutBasis, res.objVal, res.objVal,
                                         current.depth, -1, false, 0.0);
-                                hotLuAvailable = (res.basis != null && solver.getNumRows() == baseTreeRows);
+                                hotLuAvailable = (preCutBasis != null && solver.getNumRows() == baseTreeRows);
                                 continue;
                             }
                         }
@@ -1072,7 +1095,7 @@ public final class BranchAndCutSolver {
 
                     // Branching decision
                     BranchingStrategy.BranchDecision dec = BranchingStrategy.selectBranch(
-                            treeModel, (res.basis != null ? solver : null), pseudoCosts,
+                            treeModel, (solverSyncedForSb ? solver : null), pseudoCosts,
                             res.primalValues, workLb, workUb, res.objVal,
                             globalCutoff, current.depth, config, stats, branchScratch);
 
@@ -1095,19 +1118,19 @@ public final class BranchAndCutSolver {
                     if (dec.action == BranchingStrategy.Action.RESOLVE_TIGHTENED) {
                         SearchNode.BoundDelta tightDelta = new SearchNode.BoundDelta(
                                 currentBounds, dec.varIdx, dec.downBound, dec.upBound);
-                        current = new SearchNode(tightDelta, res.basis, res.objVal, res.objVal,
+                        current = new SearchNode(tightDelta, preCutBasis, res.objVal, res.objVal,
                                 current.depth, -1, false, 0.0);
-                        hotLuAvailable = (res.basis != null);
+                        hotLuAvailable = (preCutBasis != null && solver.getNumRows() == baseTreeRows);
                         continue;
                     }
 
                     // Build two children; in memory-saving mode switch to thread-local DFS to cap open nodes
                     boolean memSave = queue.isMemorySavingMode();
-                    // Always preserve BasisSnapshot for warm-start unless JVM heap is actually under pressure
-                    BasisSnapshot queuedSnap = queue.shouldDropBasis() ? null : res.basis;
+                    // Always preserve base-row BasisSnapshot for warm-start unless JVM heap is actually under pressure
+                    BasisSnapshot queuedSnap = queue.shouldDropBasis() ? null : preCutBasis;
                     SearchNode[] children = buildChildren(
                             dec, currentBounds, workLb, workUb,
-                            res.basis, queuedSnap, res.objVal, current.depth);
+                            preCutBasis, queuedSnap, res.objVal, current.depth);
                     SearchNode primaryChild = children[0];
                     SearchNode secondaryChild = children[1];
 
@@ -1118,7 +1141,7 @@ public final class BranchAndCutSolver {
                         if (primaryChild != null) {
                             current = primaryChild;
                             plungeDepth++;
-                            hotLuAvailable = (res.basis != null && solver.getNumRows() == baseTreeRows);
+                            hotLuAvailable = (preCutBasis != null && solver.getNumRows() == baseTreeRows);
                         } else {
                             current = null;
                         }
@@ -1458,17 +1481,20 @@ public final class BranchAndCutSolver {
         if (candidate == null) {
             return false;
         }
-        return tryUpdateIncumbent(candidate, false);
+        return tryUpdateIncumbentInternal(candidate, false, true);
     }
 
     /**
      * Global optimality proof check when a new incumbent strictly tightens a single-variable objective bound:
-     * solves presolvedModelRef with global root bounds + objective cutoff bound and runs up to 6 rounds
+     * solves presolvedModelRef with global root bounds + objective cutoff bound and runs up to 24 rounds
      * of globally valid cuts. Returns true iff no strictly better solution can exist anywhere.
      */
     private boolean tryProveOptimalViaGlobalCutoffCuts() {
         MipModel baseM = (presolvedModelRef != null) ? presolvedModelRef : treeModel;
         if (baseM == null || savedRootLb == null || savedRootUb == null || singleObjVar < 0) {
+            return false;
+        }
+        if (queue.isStopRequested() || stats.lpSolves.get() >= config.maxSimplexes) {
             return false;
         }
         double[] gLb = Arrays.copyOf(savedRootLb, savedRootLb.length);
@@ -1500,6 +1526,9 @@ public final class BranchAndCutSolver {
         CutManager gCutMgr = new CutManager(baseM, config, conflictGraph, vubMap, stats, packingOrbitopes);
         int gTotalAdded = 0;
         for (int cr = 0; cr < 24 && gTotalAdded < 400; cr++) {
+            if (queue.isStopRequested() || stats.lpSolves.get() >= config.maxSimplexes) {
+                break;
+            }
             List<Cut> newCuts = gCutMgr.separate(gSolver, res.primalValues, gLb, gUb, true);
             if (newCuts.isEmpty()) {
                 break;
@@ -1528,6 +1557,10 @@ public final class BranchAndCutSolver {
         if (incumbentValues == null || singleObjVar < 0 || singleObjVar >= lb.length) {
             return false;
         }
+        boolean isDiscrete = (model.varType[singleObjVar] != MipModel.VAR_CONTINUOUS);
+        if (!pureIntegerObjective && Math.abs(singleObjCoeff) < 1e-6) {
+            return false;
+        }
         double cutTarget = pureIntegerObjective
                 ? (Math.rint(incumbentInternalObj) - 1.0)
                 : (incumbentInternalObj - 1e-9);
@@ -1535,7 +1568,7 @@ public final class BranchAndCutSolver {
         boolean tightened = false;
         if (singleObjCoeff < -1e-12) {
             double newLb = rhsCut / singleObjCoeff;
-            if (model.varType[singleObjVar] != MipModel.VAR_CONTINUOUS) {
+            if (isDiscrete) {
                 newLb = pureIntegerObjective ? Math.ceil(newLb - 1e-9) : Math.ceil(newLb - 1e-6);
             }
             if (newLb > lb[singleObjVar] + 1e-9) {
@@ -1544,7 +1577,7 @@ public final class BranchAndCutSolver {
             }
         } else if (singleObjCoeff > 1e-12) {
             double newUb = rhsCut / singleObjCoeff;
-            if (model.varType[singleObjVar] != MipModel.VAR_CONTINUOUS) {
+            if (isDiscrete) {
                 newUb = pureIntegerObjective ? Math.floor(newUb + 1e-9) : Math.floor(newUb + 1e-6);
             }
             if (newUb < ub[singleObjVar] - 1e-9) {
@@ -1556,12 +1589,21 @@ public final class BranchAndCutSolver {
     }
 
     private synchronized boolean tryUpdateIncumbent(double[] origX, boolean fromHeuristic) {
-        if (!originalModel.verifyFeasibility(origX, config)) {
-            return false;
-        }
-        double[] candidate = polishFixedIntegerSolution(origX);
-        if (candidate == null) {
-            return false;
+        return tryUpdateIncumbentInternal(origX, fromHeuristic, false);
+    }
+
+    private synchronized boolean tryUpdateIncumbentInternal(double[] origX, boolean fromHeuristic, boolean alreadyPolished) {
+        double[] candidate;
+        if (alreadyPolished) {
+            candidate = origX;
+        } else {
+            if (!originalModel.verifyFeasibility(origX, config)) {
+                return false;
+            }
+            candidate = polishFixedIntegerSolution(origX);
+            if (candidate == null) {
+                return false;
+            }
         }
         double origObj = originalModel.evaluateOriginalObjective(candidate);
         double intObj = originalModel.toInternalObjective(origObj);
@@ -1620,7 +1662,7 @@ public final class BranchAndCutSolver {
                     pUb[j] = 0.0;
                 } else {
                     pLb[j] = Math.max(originalModel.lb[j], originalModel.semiLower[j]);
-                    pUb[j] = originalModel.ub[j];
+                    pUb[j] = Math.min(originalModel.ub[j], originalModel.semiUpper[j]);
                 }
             } else {
                 pLb[j] = originalModel.lb[j];
@@ -1660,8 +1702,15 @@ public final class BranchAndCutSolver {
     }
 
     private static MipModel buildTreeModelWithRootCuts(MipModel pModel, List<Cut> rootCuts) {
+        double[] lbCopy = Arrays.copyOf(pModel.lb, pModel.lb.length);
+        double[] ubCopy = Arrays.copyOf(pModel.ub, pModel.ub.length);
         if (rootCuts == null || rootCuts.isEmpty()) {
-            return pModel;
+            return new MipModel(
+                    pModel.numVars, pModel.numRows, pModel.maximize, pModel.obj, pModel.objOffset,
+                    lbCopy, ubCopy, pModel.varType,
+                    pModel.isSemicont, pModel.semiLower, pModel.semiUpper,
+                    pModel.varNames, pModel.rowColIdx, pModel.rowVal,
+                    pModel.rowLhs, pModel.rowRhs, pModel.sosConstraints);
         }
         int oldM = pModel.numRows;
         int newM = oldM + rootCuts.size();
@@ -1685,7 +1734,7 @@ public final class BranchAndCutSolver {
         }
         return new MipModel(
                 pModel.numVars, newM, pModel.maximize, pModel.obj, pModel.objOffset,
-                pModel.lb, pModel.ub, pModel.varType,
+                lbCopy, ubCopy, pModel.varType,
                 pModel.isSemicont, pModel.semiLower, pModel.semiUpper,
                 pModel.varNames, rCols, rVals, rLhs, rRhs, pModel.sosConstraints);
     }

@@ -38,6 +38,7 @@ public final class SparseLU {
     private int maxEtas = 80;
     private int etaCount;
     private int etaTotalNnz;
+    private long refactorCount;
     private int[] etaPivotRow = new int[80];
     private double[] etaPivotVal = new double[80];
     private int[][] etaIdx = new int[80][];
@@ -64,8 +65,33 @@ public final class SparseLU {
         return etaCount;
     }
 
+    public long getRefactorCount() {
+        return refactorCount;
+    }
+
+    /**
+     * Rolls back appended PFI eta updates back to targetEtaCount in O(etaCount - targetEtaCount)
+     * when no refactorization occurred (e.g. after a strong-branching probe).
+     */
+    public void truncateEtas(int targetEtaCount) {
+        if (targetEtaCount < 0 || targetEtaCount >= etaCount) {
+            return;
+        }
+        for (int e = targetEtaCount; e < etaCount; e++) {
+            if (etaIdx[e] != null) {
+                etaTotalNnz -= etaIdx[e].length;
+                etaIdx[e] = null;
+                etaVal[e] = null;
+            }
+        }
+        if (etaTotalNnz < 0) {
+            etaTotalNnz = 0;
+        }
+        etaCount = targetEtaCount;
+    }
+
     public int getRefactorFrequency() {
-        return Math.max(35, Math.min(80, Math.max(35, m / 3)));
+        return Math.min(80, Math.max(35, m / 3));
     }
 
     public boolean needsRefactor() {
@@ -91,6 +117,7 @@ public final class SparseLU {
      */
     public boolean factorize(SparseMatrix mat, int[] basis, int dim) {
         this.m = dim;
+        this.refactorCount++;
         this.etaCount = 0;
         this.etaTotalNnz = 0;
         this.singular = false;

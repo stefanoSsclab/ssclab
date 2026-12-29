@@ -146,19 +146,14 @@ public final class NodeQueue {
         return approxLiveNodes >= MEMORY_DFS_THRESHOLD || heapPressure;
     }
 
+    public void maybeRefreshHeapPressure() {
+        refreshHeapPressure();
+    }
+
     private void refreshHeapPressure() {
         Runtime rt = Runtime.getRuntime();
         long used = rt.totalMemory() - rt.freeMemory();
         heapPressure = used > HEAP_PRESSURE_BYTES;
-    }
-
-    public void markWorkerActive() {
-        lock.lock();
-        try {
-            activeWorkers++;
-        } finally {
-            lock.unlock();
-        }
     }
 
     public void markWorkerFinished() {
@@ -221,8 +216,8 @@ public final class NodeQueue {
                     : 1.0;
             long popsSinceInc = popCounter - lastIncumbentPop;
             int period;
-            if (relGap < 0.02 && popsSinceInc < 200L) {
-                // Closing gap: favor Best-Bound strongly
+            if (relGap < 0.02) {
+                // Closing gap: favor Best-Bound strongly to prove optimality
                 period = Math.min(16, Math.max(2, baseEstimatePeriod * 2));
             } else if ((relGap > 0.15 && popsSinceInc > 400L) || popsSinceInc > 1000L) {
                 // Sustained primal stall or wide gap: moderately increase Best-Estimate share
@@ -243,6 +238,14 @@ public final class NodeQueue {
             liveNodes--;
             approxLiveNodes = liveNodes;
             if (node.parentBound >= globalCutoff - 1e-9) {
+                if (primary == bestBoundQueue) {
+                    // bestBoundQueue is ascending in parentBound: all remaining open nodes are also cut off
+                    bestBoundQueue.clear();
+                    bestEstimateQueue.clear();
+                    liveNodes = 0;
+                    approxLiveNodes = 0;
+                    return null;
+                }
                 continue;
             }
             popCounter++;

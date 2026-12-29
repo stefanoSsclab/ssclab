@@ -18,8 +18,12 @@ public final class BasisSnapshot {
     public final int numRows;
 
     public BasisSnapshot(int[] basis, byte[] varStatus, int numRows) {
+        this(basis, varStatus, numRows, varStatus.length);
+    }
+
+    public BasisSnapshot(int[] basis, byte[] varStatus, int numRows, int totalCols) {
         this.basis = Arrays.copyOf(basis, numRows);
-        this.varStatus = Arrays.copyOf(varStatus, varStatus.length);
+        this.varStatus = Arrays.copyOf(varStatus, Math.min(totalCols, varStatus.length));
         this.numRows = numRows;
     }
 }

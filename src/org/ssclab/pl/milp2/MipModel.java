@@ -60,9 +60,11 @@ public final class MipModel {
 
     public final List<SosConstraint> sosConstraints;
 
-    private int[] cachedUpLocks;
-    private int[] cachedDownLocks;
+    private volatile int[] cachedUpLocks;
+    private volatile int[] cachedDownLocks;
     private int[][] cachedColRows;
+    private int cachedColRowsMaxRows = -1;
+    private int cachedColRowsMaxLen = -1;
 
     public MipModel(
             int numVars,
@@ -299,8 +301,8 @@ public final class MipModel {
                 }
             }
         }
-        this.cachedUpLocks = up;
         this.cachedDownLocks = dn;
+        this.cachedUpLocks = up;
     }
 
     public int[] getUpLocks() {
@@ -322,10 +324,10 @@ public final class MipModel {
      * for fast O(deg) local bound propagation at Branch-and-Cut nodes.
      */
     public synchronized int[][] getColRowsForPropagation(int maxRowsToIndex, int maxRowLen) {
-        if (cachedColRows != null) {
+        int mLimit = Math.min(numRows, maxRowsToIndex);
+        if (cachedColRows != null && cachedColRowsMaxRows == mLimit && cachedColRowsMaxLen == maxRowLen) {
             return cachedColRows;
         }
-        int mLimit = Math.min(numRows, maxRowsToIndex);
         int[] counts = new int[numVars];
         for (int i = 0; i < mLimit; i++) {
             int[] cols = rowColIdx[i];
@@ -352,6 +354,8 @@ public final class MipModel {
             }
         }
         this.cachedColRows = cr;
+        this.cachedColRowsMaxRows = mLimit;
+        this.cachedColRowsMaxLen = maxRowLen;
         return cr;
     }
 

@@ -51,15 +51,6 @@ public final class PseudoCostTable {
         }
     }
 
-    public synchronized boolean isReliable(int varIdx, int reliabilityThreshold) {
-        return (downCount[varIdx] >= reliabilityThreshold && upCount[varIdx] >= reliabilityThreshold)
-                || sbProbes[varIdx] >= 2 * reliabilityThreshold;
-    }
-
-    public synchronized double score(int varIdx, double fracDown, double absCj) {
-        return scoreUnlocked(varIdx, fracDown, absCj);
-    }
-
     /**
      * Computes a consistent snapshot of pseudo-cost scores, degradation estimates, and reliability
      * flags for all fractional candidates under a single lock acquisition (zero boxing, 1 lock/node).
@@ -84,20 +75,36 @@ public final class PseudoCostTable {
             double fUp = 1.0 - fDown;
             double absCj = Math.abs(obj[j]);
 
-            double avgD = (downCount[j] > 0)
-                    ? (downSum[j] / downCount[j])
-                    : (gDownAvg >= 0.0 ? gDownAvg : Math.max(1e-3, absCj));
-            double avgU = (upCount[j] > 0)
-                    ? (upSum[j] / upCount[j])
-                    : (gUpAvg >= 0.0 ? gUpAvg : Math.max(1e-3, absCj));
+            double avgD, avgDEst;
+            if (downCount[j] > 0) {
+                avgD = downSum[j] / downCount[j];
+                avgDEst = avgD;
+            } else if (gDownAvg >= 0.0) {
+                avgD = gDownAvg;
+                avgDEst = gDownAvg;
+            } else {
+                avgD = Math.max(1e-3, absCj);
+                avgDEst = 1e-3;
+            }
+            double avgU, avgUEst;
+            if (upCount[j] > 0) {
+                avgU = upSum[j] / upCount[j];
+                avgUEst = avgU;
+            } else if (gUpAvg >= 0.0) {
+                avgU = gUpAvg;
+                avgUEst = gUpAvg;
+            } else {
+                avgU = Math.max(1e-3, absCj);
+                avgUEst = 1e-3;
+            }
 
             double estD = avgD * fDown;
             double estU = avgU * fUp;
             double s = Math.max(estD, 1e-6) * Math.max(estU, 1e-6);
 
             outScores[j] = Double.isNaN(s) ? 0.0 : s;
-            outDownDeg[j] = (downCount[j] > 0 ? (downSum[j] / downCount[j]) : (gDownAvg >= 0.0 ? gDownAvg : 1e-3)) * fDown;
-            outUpDeg[j] = (upCount[j] > 0 ? (upSum[j] / upCount[j]) : (gUpAvg >= 0.0 ? gUpAvg : 1e-3)) * fUp;
+            outDownDeg[j] = avgDEst * fDown;
+            outUpDeg[j] = avgUEst * fUp;
             boolean rel = (downCount[j] >= reliabilityThreshold && upCount[j] >= reliabilityThreshold)
                     || sbProbes[j] >= sbCap;
             outReliable[j] = rel;
@@ -106,34 +113,6 @@ public final class PseudoCostTable {
             }
         }
         return anyUnreliable;
-    }
-
-    /**
-     * Computes a consistent snapshot of pseudo-cost scores for all candidate variables
-     * under a single lock acquisition, preventing concurrent mutation during sorting
-     * and eliminating O(K log K) lock contention across worker threads.
-     */
-    public synchronized void fillScores(java.util.List<Integer> vars, double[] xLp, double[] obj, double[] outScores) {
-        for (int i = 0; i < vars.size(); i++) {
-            int j = vars.get(i);
-            double v = xLp[j];
-            double s = scoreUnlocked(j, v - Math.floor(v), Math.abs(obj[j]));
-            outScores[j] = Double.isNaN(s) ? 0.0 : s;
-        }
-    }
-
-    private double scoreUnlocked(int varIdx, double fracDown, double absCj) {
-        double fracUp = 1.0 - fracDown;
-        double avgD = (downCount[varIdx] > 0)
-                ? (downSum[varIdx] / downCount[varIdx])
-                : (globalDownCount > 0 ? globalDownSum / globalDownCount : Math.max(1e-3, absCj));
-        double avgU = (upCount[varIdx] > 0)
-                ? (upSum[varIdx] / upCount[varIdx])
-                : (globalUpCount > 0 ? globalUpSum / globalUpCount : Math.max(1e-3, absCj));
-
-        double estD = avgD * fracDown;
-        double estU = avgU * fracUp;
-        return Math.max(estD, 1e-6) * Math.max(estU, 1e-6);
     }
 
     public synchronized double estimateDegradation(int varIdx, boolean isUp, double frac) {

@@ -98,9 +98,13 @@ public final class Presolver {
             if (litA == litB || litA < 0 || litB < 0 || litA >= adj.length || litB >= adj.length) {
                 return;
             }
+            if ((adj[litA] != null && adj[litA].length >= 64)
+                    || (adj[litB] != null && adj[litB].length >= 64)) {
+                return;
+            }
             boolean addedA = addEdge(litA, litB);
             boolean addedB = addEdge(litB, litA);
-            if (addedA || addedB) {
+            if (addedA && addedB) {
                 hasEdges = true;
                 edgeCount++;
             }
@@ -217,6 +221,7 @@ public final class Presolver {
         double[] semiUb = Arrays.copyOf(orig.semiUpper, n);
 
         boolean[] protectedVar = new boolean[n];
+        boolean[] isSosVar = new boolean[n];
         for (int j = 0; j < n; j++) {
             if (isSemi[j]) {
                 protectedVar[j] = true;
@@ -240,6 +245,7 @@ public final class Presolver {
             MipModel.SosConstraint sos = orig.sosConstraints.get(g);
             for (int v : sos.varIndices) {
                 protectedVar[v] = true;
+                isSosVar[v] = true;
                 if (sos.forced && sos.binary) {
                     varType[v] = MipModel.VAR_BINARY;
                     lb[v] = Math.max(lb[v], 0.0);
@@ -300,10 +306,16 @@ public final class Presolver {
                 }
                 if (isSemi[j]) {
                     if (ub[j] < semiLb[j] - 1e-9) {
+                        if (lb[j] > 1e-9) {
+                            stats.presolveTimeNanos.addAndGet(System.nanoTime() - t0);
+                            return new PresolveResult(true, null, null, null, null);
+                        }
                         lb[j] = 0.0;
                         ub[j] = 0.0;
                         isSemi[j] = false;
-                        protectedVar[j] = false;
+                        if (!isSosVar[j]) {
+                            protectedVar[j] = false;
+                        }
                         progress = true;
                     } else if (lb[j] > 1e-9) {
                         double newLb = Math.max(lb[j], semiLb[j]);
@@ -936,6 +948,13 @@ public final class Presolver {
             }
         }
 
+        // Ensure any variables fixed on the final pass (e.g. Step 3 dual fixing) are stripped before Step 5b/6/compaction
+        if (!stripFixedVarsFromRows(m, colFixed, fixedVal, rCols, rVals, rLhs, rRhs, rowActive, pTol)) {
+            stats.presolveTimeNanos.addAndGet(System.nanoTime() - t0);
+            return new PresolveResult(true, null, null, null, null);
+        }
+        int fixedBeforePostSteps = fixedCount;
+
         // 5. MILP-only Implied-Integer Detection (equality & objective-locked bottleneck variables)
         if (isMilp) {
             int[] upL = new int[n];
@@ -1116,6 +1135,23 @@ public final class Presolver {
             }
         }
 
+        // Lightweight post-Step-5b/6 FBBT & fixed-variable cascade (propagates GF(2) and orbitope zeros)
+        if (fixedCount > fixedBeforePostSteps) {
+            double[] offsetBox = new double[] { objOffset };
+            int[] fixBox = new int[] { fixedCount };
+            int[] tightBox = new int[] { tightenCount };
+            if (!runPostFixFbbtAndStrip(
+                    n, m, obj, lb, ub, varType, isSemi, protectedVar,
+                    colFixed, fixedVal, rCols, rVals, rLhs, rRhs, rowActive,
+                    pTol, offsetBox, fixBox, tightBox)) {
+                stats.presolveTimeNanos.addAndGet(System.nanoTime() - t0);
+                return new PresolveResult(true, null, null, null, null);
+            }
+            objOffset = offsetBox[0];
+            fixedCount = fixBox[0];
+            tightenCount = tightBox[0];
+        }
+
         // Compact remaining non-fixed variables
         int pVars = 0;
         int[] origToPresolved = new int[n];
@@ -1221,15 +1257,22 @@ public final class Presolver {
             mappedOrbitopes = new ArrayList<>(rawPackingOrbitopes.size());
             for (int oi = 0; oi < rawPackingOrbitopes.size(); oi++) {
                 int[][] raw = rawPackingOrbitopes.get(oi);
+                boolean hasFixedOne = false;
                 int[][] mapped = new int[raw.length][];
-                for (int r = 0; r < raw.length; r++) {
+                for (int r = 0; r < raw.length && !hasFixedOne; r++) {
                     mapped[r] = new int[raw[r].length];
                     for (int c = 0; c < raw[r].length; c++) {
                         int oj = raw[r][c];
+                        if (oj >= 0 && oj < n && colFixed[oj] && fixedVal[oj] > 0.5) {
+                            hasFixedOne = true;
+                            break;
+                        }
                         mapped[r][c] = (oj >= 0 && oj < n) ? origToPresolved[oj] : -1;
                     }
                 }
-                mappedOrbitopes.add(mapped);
+                if (!hasFixedOne) {
+                    mappedOrbitopes.add(mapped);
+                }
             }
         }
 
@@ -1253,17 +1296,193 @@ public final class Presolver {
     }
 
     private static String bndKey(double v) {
-        if (v < -1e20) return "-I";
-        if (v > 1e20) return "+I";
-        long q = Math.round(v * 1e9);
-        if (q == 0L) q = 0L;
-        return Long.toString(q);
+        if (Double.isInfinite(v)) {
+            return v < 0.0 ? "-I" : "+I";
+        }
+        return numKey(v);
     }
 
     private static String numKey(double v) {
-        long q = Math.round(v * 1e9);
-        if (q == 0L) q = 0L;
-        return Long.toString(q);
+        if (Math.abs(v) <= 1e9) {
+            long q = Math.round(v * 1e9);
+            if (q == 0L) q = 0L;
+            return Long.toString(q);
+        }
+        return String.format(java.util.Locale.ROOT, "%.12e", v);
+    }
+
+    private static boolean runPostFixFbbtAndStrip(
+            int n, int m, double[] obj, double[] lb, double[] ub, byte[] varType,
+            boolean[] isSemi, boolean[] protectedVar,
+            boolean[] colFixed, double[] fixedVal,
+            int[][] rCols, double[][] rVals, double[] rLhs, double[] rRhs, boolean[] rowActive,
+            double pTol, double[] offsetBox, int[] fixBox, int[] tightBox) {
+        for (int pass = 0; pass < 3; pass++) {
+            boolean progress = false;
+            for (int j = 0; j < n; j++) {
+                if (colFixed[j]) continue;
+                if (varType[j] != MipModel.VAR_CONTINUOUS && !isSemi[j]) {
+                    if (!Double.isInfinite(lb[j])) {
+                        double cl = Math.ceil(lb[j] - 1e-9);
+                        if (cl > lb[j] + 1e-12) {
+                            lb[j] = cl;
+                            tightBox[0]++;
+                            progress = true;
+                        }
+                    }
+                    if (!Double.isInfinite(ub[j])) {
+                        double fu = Math.floor(ub[j] + 1e-9);
+                        if (fu < ub[j] - 1e-12) {
+                            ub[j] = fu;
+                            tightBox[0]++;
+                            progress = true;
+                        }
+                    }
+                }
+                if (lb[j] > ub[j] + pTol) {
+                    return false;
+                }
+                if (!protectedVar[j] && !Double.isInfinite(lb[j]) && !Double.isInfinite(ub[j])
+                        && (ub[j] - lb[j]) <= pTol) {
+                    double fv = 0.5 * (lb[j] + ub[j]);
+                    if (varType[j] != MipModel.VAR_CONTINUOUS) {
+                        fv = Math.rint(fv);
+                    }
+                    if (fv == -0.0) fv = 0.0;
+                    colFixed[j] = true;
+                    fixedVal[j] = fv;
+                    lb[j] = fv;
+                    ub[j] = fv;
+                    offsetBox[0] += obj[j] * fv;
+                    obj[j] = 0.0;
+                    fixBox[0]++;
+                    progress = true;
+                }
+            }
+            if (!stripFixedVarsFromRows(m, colFixed, fixedVal, rCols, rVals, rLhs, rRhs, rowActive, pTol)) {
+                return false;
+            }
+            for (int i = 0; i < m; i++) {
+                if (!rowActive[i]) continue;
+                int[] cols = rCols[i];
+                double[] vals = rVals[i];
+                int len = cols.length;
+                if (len == 0) {
+                    if ((!Double.isInfinite(rLhs[i]) && 0.0 < rLhs[i] - pTol)
+                            || (!Double.isInfinite(rRhs[i]) && 0.0 > rRhs[i] + pTol)) {
+                        return false;
+                    }
+                    rowActive[i] = false;
+                    continue;
+                }
+                if (len == 1) {
+                    int j = cols[0];
+                    double a = vals[0];
+                    if (Math.abs(a) <= 1e-13) continue;
+                    if (!Double.isInfinite(rRhs[i])) {
+                        double b = rRhs[i] / a;
+                        if (a > 0.0) {
+                            if (b < ub[j] - 1e-12) { ub[j] = b; tightBox[0]++; progress = true; }
+                        } else {
+                            if (b > lb[j] + 1e-12) { lb[j] = b; tightBox[0]++; progress = true; }
+                        }
+                    }
+                    if (!Double.isInfinite(rLhs[i])) {
+                        double b = rLhs[i] / a;
+                        if (a > 0.0) {
+                            if (b > lb[j] + 1e-12) { lb[j] = b; tightBox[0]++; progress = true; }
+                        } else {
+                            if (b < ub[j] - 1e-12) { ub[j] = b; tightBox[0]++; progress = true; }
+                        }
+                    }
+                    if (lb[j] > ub[j] + pTol) return false;
+                    rowActive[i] = false;
+                    progress = true;
+                    continue;
+                }
+                if (len > 64) continue;
+                double minAct = 0.0;
+                double maxAct = 0.0;
+                int infMin = 0, infMax = 0;
+                int infMinK = -1, infMaxK = -1;
+                for (int k = 0; k < len; k++) {
+                    int j = cols[k];
+                    double a = vals[k];
+                    if (a > 0.0) {
+                        if (Double.isInfinite(lb[j])) { infMin++; infMinK = k; } else minAct += a * lb[j];
+                        if (Double.isInfinite(ub[j])) { infMax++; infMaxK = k; } else maxAct += a * ub[j];
+                    } else {
+                        if (Double.isInfinite(ub[j])) { infMin++; infMinK = k; } else minAct += a * ub[j];
+                        if (Double.isInfinite(lb[j])) { infMax++; infMaxK = k; } else maxAct += a * lb[j];
+                    }
+                }
+                if (infMin == 0 && !Double.isInfinite(rRhs[i]) && minAct > rRhs[i] + pTol * (1.0 + Math.abs(rRhs[i]))) {
+                    return false;
+                }
+                if (infMax == 0 && !Double.isInfinite(rLhs[i]) && maxAct < rLhs[i] - pTol * (1.0 + Math.abs(rLhs[i]))) {
+                    return false;
+                }
+                boolean rhsRed = Double.isInfinite(rRhs[i]) || (infMax == 0 && maxAct <= rRhs[i] + pTol);
+                boolean lhsRed = Double.isInfinite(rLhs[i]) || (infMin == 0 && minAct >= rLhs[i] - pTol);
+                if (rhsRed && lhsRed) {
+                    rowActive[i] = false;
+                    progress = true;
+                    continue;
+                }
+                if (infMin <= 1 && !Double.isInfinite(rRhs[i])) {
+                    for (int k = 0; k < len; k++) {
+                        if (infMin == 1 && k != infMinK) continue;
+                        int j = cols[k];
+                        double a = vals[k];
+                        if (Math.abs(a) < 1e-10) continue;
+                        double restMin = (infMin == 0) ? (minAct - a * (a > 0.0 ? lb[j] : ub[j])) : minAct;
+                        double nb = (rRhs[i] - restMin) / a;
+                        if (a > 0.0) {
+                            if (nb < ub[j] - 1e-9 * (1.0 + Math.abs(ub[j]))) {
+                                ub[j] = nb;
+                                tightBox[0]++;
+                                progress = true;
+                                if (lb[j] > ub[j] + pTol) return false;
+                            }
+                        } else {
+                            if (nb > lb[j] + 1e-9 * (1.0 + Math.abs(lb[j]))) {
+                                lb[j] = nb;
+                                tightBox[0]++;
+                                progress = true;
+                                if (lb[j] > ub[j] + pTol) return false;
+                            }
+                        }
+                    }
+                }
+                if (infMax <= 1 && !Double.isInfinite(rLhs[i])) {
+                    for (int k = 0; k < len; k++) {
+                        if (infMax == 1 && k != infMaxK) continue;
+                        int j = cols[k];
+                        double a = vals[k];
+                        if (Math.abs(a) < 1e-10) continue;
+                        double restMax = (infMax == 0) ? (maxAct - a * (a > 0.0 ? ub[j] : lb[j])) : maxAct;
+                        double nb = (rLhs[i] - restMax) / a;
+                        if (a > 0.0) {
+                            if (nb > lb[j] + 1e-9 * (1.0 + Math.abs(lb[j]))) {
+                                lb[j] = nb;
+                                tightBox[0]++;
+                                progress = true;
+                                if (lb[j] > ub[j] + pTol) return false;
+                            }
+                        } else {
+                            if (nb < ub[j] - 1e-9 * (1.0 + Math.abs(ub[j]))) {
+                                ub[j] = nb;
+                                tightBox[0]++;
+                                progress = true;
+                                if (lb[j] > ub[j] + pTol) return false;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!progress) break;
+        }
+        return stripFixedVarsFromRows(m, colFixed, fixedVal, rCols, rVals, rLhs, rRhs, rowActive, pTol);
     }
 
     /**
@@ -1783,6 +2002,7 @@ public final class Presolver {
                             }
                         }
                     }
+                    Map<Integer, Integer> waveClaim = new HashMap<>();
                     for (int rr : touchedRows) {
                         int hitCnt = 0;
                         int lastBk = -1;
@@ -1797,6 +2017,9 @@ public final class Presolver {
                         }
                         if (hitCnt == K) {
                             couplingRows.add(rr);
+                            for (int b = 0; b < K; b++) {
+                                blocksRows[b].remove(rr);
+                            }
                         } else if (hitCnt == 1) {
                             int bk = lastBk;
                             blocksRows[bk].add(rr);
@@ -1816,21 +2039,33 @@ public final class Presolver {
                                         }
                                     }
                                     if (!inOther) {
-                                        if (usedVars[c] || colFixed[c] || protectedVar[c] || isSemi[c]) {
-                                            ok = false;
-                                            break;
+                                        Integer prevClaim = waveClaim.get(c);
+                                        if (prevClaim == null) {
+                                            waveClaim.put(c, bk);
+                                        } else if (prevClaim != bk) {
+                                            waveClaim.put(c, -2); // claimed by multiple blocks => shared/coupling
                                         }
-                                        blockOfVar[c] = bk;
-                                        blocksVars[bk].add(c);
-                                        touchedBlockVars.add(c);
-                                        changed = true;
                                     }
                                 }
                             }
-                            if (!ok) break;
                         } else {
                             ok = false;
                             break;
+                        }
+                    }
+                    if (ok && !waveClaim.isEmpty()) {
+                        for (Map.Entry<Integer, Integer> entry : waveClaim.entrySet()) {
+                            int c = entry.getKey();
+                            int bk = entry.getValue();
+                            if (bk < 0) continue;
+                            if (usedVars[c] || colFixed[c] || protectedVar[c] || isSemi[c]) {
+                                ok = false;
+                                break;
+                            }
+                            blockOfVar[c] = bk;
+                            blocksVars[bk].add(c);
+                            touchedBlockVars.add(c);
+                            changed = true;
                         }
                     }
                 }
@@ -2192,7 +2427,9 @@ public final class Presolver {
     private static ConflictGraph extractConflicts(MipModel model, double tol) {
         ConflictGraph cg = new ConflictGraph(model.numVars);
         for (int i = 0; i < model.numRows; i++) {
-            if (Double.isInfinite(model.rowRhs[i])) {
+            boolean hasRhs = !Double.isInfinite(model.rowRhs[i]);
+            boolean hasLhs = !Double.isInfinite(model.rowLhs[i]);
+            if (!hasRhs && !hasLhs) {
                 continue;
             }
             int[] cols = model.rowColIdx[i];
@@ -2200,21 +2437,37 @@ public final class Presolver {
             if (cols.length < 2 || cols.length > 60) {
                 continue;
             }
-            // Compute min activity
+            // Compute min & max activity for <= (rowRhs) and >= (rowLhs)
             double minAct = 0.0;
-            boolean finiteMin = true;
+            double maxAct = 0.0;
+            boolean finiteMin = hasRhs;
+            boolean finiteMax = hasLhs;
             for (int k = 0; k < cols.length; k++) {
                 int j = cols[k];
                 double a = vals[k];
-                if (a > 0.0) {
-                    if (Double.isInfinite(model.lb[j])) { finiteMin = false; break; }
-                    minAct += a * model.lb[j];
-                } else {
-                    if (Double.isInfinite(model.ub[j])) { finiteMin = false; break; }
-                    minAct += a * model.ub[j];
+                if (finiteMin) {
+                    if (a > 0.0) {
+                        if (Double.isInfinite(model.lb[j])) finiteMin = false;
+                        else minAct += a * model.lb[j];
+                    } else {
+                        if (Double.isInfinite(model.ub[j])) finiteMin = false;
+                        else minAct += a * model.ub[j];
+                    }
+                }
+                if (finiteMax) {
+                    if (a > 0.0) {
+                        if (Double.isInfinite(model.ub[j])) finiteMax = false;
+                        else maxAct += a * model.ub[j];
+                    } else {
+                        if (Double.isInfinite(model.lb[j])) finiteMax = false;
+                        else maxAct += a * model.lb[j];
+                    }
+                }
+                if (!finiteMin && !finiteMax) {
+                    break;
                 }
             }
-            if (!finiteMin) {
+            if (!finiteMin && !finiteMax) {
                 continue;
             }
             // Check pairs of binary vars
@@ -2232,10 +2485,23 @@ public final class Presolver {
                     double a2 = vals[q];
                     // Test all 4 combinations (v1, v2) in {0, 1}^2
                     for (int v1 = 0; v1 <= 1; v1++) {
-                        double c1 = (a1 > 0.0) ? a1 * (v1 - model.lb[j1]) : a1 * (v1 - model.ub[j1]);
+                        double c1Min = finiteMin ? ((a1 > 0.0) ? a1 * (v1 - model.lb[j1]) : a1 * (v1 - model.ub[j1])) : 0.0;
+                        double c1Max = finiteMax ? ((a1 > 0.0) ? a1 * (v1 - model.ub[j1]) : a1 * (v1 - model.lb[j1])) : 0.0;
                         for (int v2 = 0; v2 <= 1; v2++) {
-                            double c2 = (a2 > 0.0) ? a2 * (v2 - model.lb[j2]) : a2 * (v2 - model.ub[j2]);
-                            if (minAct + c1 + c2 > model.rowRhs[i] + tol) {
+                            boolean conflict = false;
+                            if (finiteMin) {
+                                double c2Min = (a2 > 0.0) ? a2 * (v2 - model.lb[j2]) : a2 * (v2 - model.ub[j2]);
+                                if (minAct + c1Min + c2Min > model.rowRhs[i] + tol) {
+                                    conflict = true;
+                                }
+                            }
+                            if (!conflict && finiteMax) {
+                                double c2Max = (a2 > 0.0) ? a2 * (v2 - model.ub[j2]) : a2 * (v2 - model.lb[j2]);
+                                if (maxAct + c1Max + c2Max < model.rowLhs[i] - tol) {
+                                    conflict = true;
+                                }
+                            }
+                            if (conflict) {
                                 int lit1 = (v1 == 1) ? 2 * j1 : 2 * j1 + 1;
                                 int lit2 = (v2 == 1) ? 2 * j2 : 2 * j2 + 1;
                                 cg.addConflict(lit1, lit2);

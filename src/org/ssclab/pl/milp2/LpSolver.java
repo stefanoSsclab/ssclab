@@ -278,7 +278,8 @@ public final class LpSolver {
         double pTol = Math.max(1e-6, cfg.feasCheckTol * 10.0);
         boolean max = model.maximize;
 
-        double dualObj = model.objOffset;
+        double senseSign = max ? -1.0 : 1.0;
+        double dualObj = senseSign * model.objOffset;
 
         for (int i = 0; i < m; i++) {
             double yi = y[i];
@@ -312,12 +313,28 @@ public final class LpSolver {
                 }
                 dualObj += model.rowLhs[i] * yi;
             } else if (hasLhs && hasRhs) {
-                // EQ constraint: a^T x == b (y free)
-                dualObj += model.rowRhs[i] * yi;
+                if (Math.abs(model.rowRhs[i] - model.rowLhs[i]) <= 1e-12) {
+                    // EQ constraint: a^T x == b (y free)
+                    dualObj += model.rowRhs[i] * yi;
+                } else {
+                    // Ranged constraint: lhs <= a^T x <= rhs
+                    if (max ? (yi > dTol) : (yi < -dTol)) {
+                        if (Math.abs(model.rowRhs[i] - act) > pTol * (1.0 + Math.abs(model.rowRhs[i]))) {
+                            return false;
+                        }
+                        dualObj += model.rowRhs[i] * yi;
+                    } else if (max ? (yi < -dTol) : (yi > dTol)) {
+                        if (Math.abs(act - model.rowLhs[i]) > pTol * (1.0 + Math.abs(model.rowLhs[i]))) {
+                            return false;
+                        }
+                        dualObj += model.rowLhs[i] * yi;
+                    } else {
+                        dualObj += act * yi;
+                    }
+                }
             }
         }
 
-        double senseSign = max ? -1.0 : 1.0;
         for (int j = 0; j < n; j++) {
             double rj = r[j];
             if (!Double.isFinite(rj)) {

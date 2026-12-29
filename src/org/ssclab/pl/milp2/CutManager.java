@@ -19,7 +19,9 @@ public final class CutManager {
     private final MipModel model;
     private final SolverConfig config;
     private final Presolver.ConflictGraph conflictGraph;
-    private final Map<Integer, Presolver.VubInfo> vubMap;
+    private final Presolver.VubInfo[] vubByCol;
+    private final boolean hasVubs;
+    private final double objNorm;
     private final SolverStats stats;
 
     private double[] alphaBuf;
@@ -80,7 +82,23 @@ public final class CutManager {
         this.model = model;
         this.config = config;
         this.conflictGraph = conflictGraph;
-        this.vubMap = vubMap;
+        this.vubByCol = new Presolver.VubInfo[model.numVars];
+        boolean anyVub = false;
+        if (vubMap != null && !vubMap.isEmpty()) {
+            for (Map.Entry<Integer, Presolver.VubInfo> e : vubMap.entrySet()) {
+                int col = e.getKey();
+                if (col >= 0 && col < model.numVars && e.getValue() != null) {
+                    this.vubByCol[col] = e.getValue();
+                    anyVub = true;
+                }
+            }
+        }
+        this.hasVubs = anyVub;
+        double oNormSq = 0.0;
+        for (int j = 0; j < model.numVars; j++) {
+            oNormSq += model.obj[j] * model.obj[j];
+        }
+        this.objNorm = Math.sqrt(oNormSq);
         this.stats = stats;
         this.packingOrbitopes = (packingOrbitopes != null)
                 ? packingOrbitopes
@@ -96,7 +114,7 @@ public final class CutManager {
         for (int i = 0; i < model.numRows; i++) {
             isIntRow[i] = checkRowAllInteger(i);
         }
-        this.lotSizingChains = (vubMap != null && !vubMap.isEmpty())
+        this.lotSizingChains = this.hasVubs
                 ? detectLotSizingChains()
                 : Collections.<LotSizingChain>emptyList();
     }
@@ -144,7 +162,7 @@ public final class CutManager {
         if (!packingOrbitopes.isEmpty()) {
             generateOrbitopeCuts(xLp, minEfficacy, candidates);
         }
-        if (vubMap != null && !vubMap.isEmpty()) {
+        if (hasVubs) {
             generateFlowCoverCuts(xLp, nodeLb, nodeUb, minEfficacy, candidates);
             if (!lotSizingChains.isEmpty()) {
                 generateLotSizingCuts(xLp, nodeLb, nodeUb, minEfficacy, isRoot, candidates);
@@ -320,7 +338,6 @@ public final class CutManager {
 
     private void generateMirCuts(double[] xLp, double[] nodeLb, double[] nodeUb, double minEfficacy,
             boolean isRoot, List<Cut> out) {
-        boolean hasVubs = (vubMap != null && !vubMap.isEmpty());
         for (int i = 0; i < model.numRows; i++) {
             int[] cols = model.rowColIdx[i];
             double[] vals = model.rowVal[i];
@@ -364,7 +381,6 @@ public final class CutManager {
         int[][] colRows = model.getColRowsForPropagation(m, 48);
 
         // Identify tight/nearly-tight directional base rows (rowIdx, sign: +1 for <= rhs, -1 for >= lhs)
-        double[] rowAct = new double[m];
         boolean[] tightRhs = new boolean[m];
         boolean[] tightLhs = new boolean[m];
         for (int i = 0; i < m; i++) {
@@ -377,7 +393,6 @@ public final class CutManager {
             for (int k = 0; k < cols.length; k++) {
                 act += vals[k] * xLp[cols[k]];
             }
-            rowAct[i] = act;
             if (!Double.isInfinite(model.rowRhs[i])) {
                 double slack = model.rowRhs[i] - act;
                 tightRhs[i] = slack >= -1e-4 * (1.0 + Math.abs(model.rowRhs[i]))
@@ -519,7 +534,7 @@ public final class CutManager {
                             pairsTried++;
                             double aggRhs = b1 + mu2 * b2;
                             tryMirOnRow(aCols, aVals, 1.0, aggRhs, xLp, nodeLb, nodeUb, minEfficacy, out);
-                            if (vubMap != null && !vubMap.isEmpty()) {
+                            if (hasVubs) {
                                 tryVubMirOnRow(aCols, aVals, 1.0, aggRhs, xLp, nodeLb, nodeUb, minEfficacy, out);
                             }
                         }
@@ -544,7 +559,7 @@ public final class CutManager {
             double minEfficacy, List<Cut> out) {
         int m = model.numRows;
         int n = model.numVars;
-        if (m < 2 || m > 3000 || vubMap == null || vubMap.isEmpty()) {
+        if (m < 2 || m > 3000 || !hasVubs) {
             return;
         }
 
@@ -642,7 +657,7 @@ public final class CutManager {
                             continue;
                         }
                         double prio;
-                        if (!vubMap.containsKey(j)) {
+                        if (vubByCol[j] == null) {
                             prio = 100.0 + Math.abs(xLp[j]);
                         } else if (Double.isInfinite(nodeLb[j]) || xLp[j] > nodeLb[j] + 1e-5) {
                             prio = 1.0 + xLp[j];
@@ -896,7 +911,7 @@ public final class CutManager {
         boolean anyVub = false;
         for (int k = 0; k < len; k++) {
             int j = cols[k];
-            if (model.varType[j] == MipModel.VAR_CONTINUOUS && vubMap.containsKey(j)) {
+            if (model.varType[j] == MipModel.VAR_CONTINUOUS && vubByCol[j] != null) {
                 anyVub = true;
                 break;
             }
@@ -952,7 +967,7 @@ public final class CutManager {
             }
 
             // Continuous variable: decide among LB, UB, and VUB (x_j = c_j * z_j - s_j, s_j >= 0)
-            Presolver.VubInfo vub = vubMap.get(j);
+            Presolver.VubInfo vub = vubByCol[j];
             boolean useVub = false;
             double cEff = 0.0;
             if (vub != null && Math.abs(vub.constant) <= 1e-9 && vub.coeff > 1e-12
@@ -2229,7 +2244,7 @@ public final class CutManager {
         for (int k = 0; k < len; k++) {
             int j = cols[k];
             double a = rowSign * vals[k];
-            Presolver.VubInfo vub = vubMap.get(j);
+            Presolver.VubInfo vub = vubByCol[j];
             if (a > 1e-9 && vub != null && Math.abs(vub.constant) <= 1e-9 && nodeLb[j] >= -1e-9
                     && nodeLb[vub.binVar] >= -1e-9 && nodeUb[vub.binVar] <= 1.0 + 1e-9) {
                 flowIdx.add(k);
@@ -2265,7 +2280,7 @@ public final class CutManager {
             int k = flowIdx.get(t);
             int j = cols[k];
             double a = rowSign * vals[k];
-            Presolver.VubInfo vub = vubMap.get(j);
+            Presolver.VubInfo vub = vubByCol[j];
             double uEff = Double.isInfinite(nodeUb[j]) ? vub.coeff : Math.min(vub.coeff, nodeUb[j]);
             double mj = a * uEff;
             if (mj > adjRhs + 1e-6) {
@@ -2313,8 +2328,8 @@ public final class CutManager {
         Collections.sort(flowIdx, new Comparator<Integer>() {
             @Override
             public int compare(Integer k1, Integer k2) {
-                int z1 = vubMap.get(cols[k1]).binVar;
-                int z2 = vubMap.get(cols[k2]).binVar;
+                int z1 = vubByCol[cols[k1]].binVar;
+                int z2 = vubByCol[cols[k2]].binVar;
                 return Double.compare(xLp[z2], xLp[z1]);
             }
         });
@@ -2325,7 +2340,7 @@ public final class CutManager {
             int k = flowIdx.get(t);
             int j = cols[k];
             double a = rowSign * vals[k];
-            Presolver.VubInfo vub = vubMap.get(j);
+            Presolver.VubInfo vub = vubByCol[j];
             double uEff = Double.isInfinite(nodeUb[j]) ? vub.coeff : Math.min(vub.coeff, nodeUb[j]);
             double mj = a * uEff;
             cover.add(k);
@@ -2343,7 +2358,7 @@ public final class CutManager {
         for (int t = cover.size() - 1; t >= 0 && cover.size() > 1; t--) {
             int k = cover.get(t);
             int j = cols[k];
-            Presolver.VubInfo vub = vubMap.get(j);
+            Presolver.VubInfo vub = vubByCol[j];
             double uEff = Double.isInfinite(nodeUb[j]) ? vub.coeff : Math.min(vub.coeff, nodeUb[j]);
             double mj = (rowSign * vals[k]) * uEff;
             if (mSum - mj > adjRhs + 1e-6) {
@@ -2364,7 +2379,7 @@ public final class CutManager {
             int k = cover.get(t);
             int j = cols[k];
             double a = rowSign * vals[k];
-            Presolver.VubInfo vub = vubMap.get(j);
+            Presolver.VubInfo vub = vubByCol[j];
             double uEff = Double.isInfinite(nodeUb[j]) ? vub.coeff : Math.min(vub.coeff, nodeUb[j]);
             double mj = a * uEff;
             double coeffZ = Math.max(0.0, mj - lambda);
@@ -2456,7 +2471,7 @@ public final class CutManager {
                         continue;
                     }
                     double posA = -a;
-                    Presolver.VubInfo vub = vubMap.get(j);
+                    Presolver.VubInfo vub = vubByCol[j];
                     boolean useBin = false;
                     double cap = 0.0;
                     int z = -1;
@@ -2517,7 +2532,7 @@ public final class CutManager {
                 demand += a * nodeLb[j];
             } else if (a < -1e-12) {
                 double posA = -a;
-                Presolver.VubInfo vub = vubMap.get(j);
+                Presolver.VubInfo vub = vubByCol[j];
                 if (vub != null && Math.abs(vub.constant) <= 1e-9 && vub.coeff > 1e-12
                         && nodeLb[j] >= -1e-9
                         && nodeLb[vub.binVar] >= -1e-9 && nodeUb[vub.binVar] <= 1.0 + 1e-9) {
@@ -2673,7 +2688,7 @@ public final class CutManager {
                         ok = false;
                         break;
                     }
-                    Presolver.VubInfo vub = vubMap.get(j);
+                    Presolver.VubInfo vub = vubByCol[j];
                     if (a > 1e-12) {
                         if (vub != null && Math.abs(vub.constant) <= 1e-9 && vub.coeff > 1e-12) {
                             vCols[vCnt] = j;
@@ -2940,7 +2955,7 @@ public final class CutManager {
                                 break;
                             }
                             double cx = rk.vubCoeffs[p];
-                            Presolver.VubInfo vub = vubMap.get(xj);
+                            Presolver.VubInfo vub = vubByCol[xj];
                             boolean useBin = false;
                             double cap = 0.0;
                             int z = -1;
@@ -3114,25 +3129,25 @@ public final class CutManager {
             filtered.add(c);
         }
 
-        // Rank by score: efficacy + 0.1 * objParallelism + 0.05 * intSupport
-        double objNorm = 0.0;
-        for (int j = 0; j < model.numVars; j++) {
-            objNorm += model.obj[j] * model.obj[j];
+        // Rank by precomputed score: efficacy + 0.1 * objParallelism + 0.05 * intSupport
+        int fSize = filtered.size();
+        final double[] cutScores = new double[fSize];
+        Integer[] order = new Integer[fSize];
+        for (int i = 0; i < fSize; i++) {
+            cutScores[i] = scoreCut(filtered.get(i), this.objNorm);
+            order[i] = i;
         }
-        objNorm = Math.sqrt(objNorm);
-        final double fObjNorm = objNorm;
-
-        Collections.sort(filtered, new Comparator<Cut>() {
+        Arrays.sort(order, new Comparator<Integer>() {
             @Override
-            public int compare(Cut a, Cut b) {
-                return Double.compare(scoreCut(b, fObjNorm), scoreCut(a, fObjNorm));
+            public int compare(Integer a, Integer b) {
+                return Double.compare(cutScores[b], cutScores[a]);
             }
         });
 
         List<Cut> accepted = new ArrayList<>();
         int denseGmiAccepted = 0;
-        for (int i = 0; i < filtered.size() && accepted.size() < maxCuts; i++) {
-            Cut c = filtered.get(i);
+        for (int oi = 0; oi < fSize && accepted.size() < maxCuts; oi++) {
+            Cut c = filtered.get(order[oi]);
             if (c.type == Cut.CutType.GMI && c.cols.length > 120 && denseGmiAccepted >= 8) {
                 continue;
             }

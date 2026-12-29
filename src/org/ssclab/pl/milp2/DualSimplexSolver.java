@@ -218,7 +218,16 @@ public final class DualSimplexSolver {
     }
 
     public BasisSnapshot captureBasis() {
-        return new BasisSnapshot(basis, varStatus, m);
+        return new BasisSnapshot(basis, varStatus, m, totalCols);
+    }
+
+    /**
+     * Updates the structural objective vector in place (e.g. for Feasibility Pump warm-start).
+     */
+    public void updateObjective(double[] newObj) {
+        System.arraycopy(newObj, 0, origCost, 0, n);
+        System.arraycopy(newObj, 0, cost, 0, n);
+        perturbed = false;
     }
 
     public void initAllLogicalBasis() {
@@ -352,6 +361,12 @@ public final class DualSimplexSolver {
                         varStatus[j] = !Double.isInfinite(ub[j]) ? BasisSnapshot.AT_UPPER : BasisSnapshot.FREE;
                     } else if (varStatus[j] == BasisSnapshot.AT_UPPER && Double.isInfinite(ub[j])) {
                         varStatus[j] = !Double.isInfinite(lb[j]) ? BasisSnapshot.AT_LOWER : BasisSnapshot.FREE;
+                    } else if (varStatus[j] == BasisSnapshot.FREE) {
+                        if (!Double.isInfinite(lb[j])) {
+                            varStatus[j] = BasisSnapshot.AT_LOWER;
+                        } else if (!Double.isInfinite(ub[j])) {
+                            varStatus[j] = BasisSnapshot.AT_UPPER;
+                        }
                     }
                 }
             }
@@ -385,13 +400,7 @@ public final class DualSimplexSolver {
             varStatus[logicalCol] = BasisSnapshot.BASIC;
             pi[rowIdx] = 0.0;
             dseWeight[rowIdx] = 1.0;
-
-            // Initial basic value x_s = a_cut^T x
-            double act = 0.0;
-            for (int t = 0; t < cut.cols.length; t++) {
-                act += cut.vals[t] * getCurrentVarValue(cut.cols[t]);
-            }
-            xB[rowIdx] = act;
+            xB[rowIdx] = 0.0;
         }
         m = newM;
         totalCols = n + m;
@@ -421,7 +430,6 @@ public final class DualSimplexSolver {
             }
             used[col] = true;
         }
-        Arrays.fill(varStatus, 0, totalCols, BasisSnapshot.AT_LOWER);
         for (int j = 0; j < totalCols; j++) {
             varStatus[j] = chooseInitialNonbasicStatus(j, origCost[j]);
         }
@@ -450,6 +458,8 @@ public final class DualSimplexSolver {
         System.arraycopy(lb, 0, sbSavedLb, 0, n);
         System.arraycopy(ub, 0, sbSavedUb, 0, n);
         boolean wasHot = hasHotLU;
+        long prevRefactors = lu.getRefactorCount();
+        int prevEtas = lu.getEtaCount();
 
         // Apply probe bound (sync savedNodeLb/Ub too so Phase 1 restore preserves probe bounds)
         lb[varIdx] = newLb;
@@ -463,11 +473,23 @@ public final class DualSimplexSolver {
                 varStatus[varIdx] = BasisSnapshot.AT_UPPER;
             } else if (varStatus[varIdx] == BasisSnapshot.AT_UPPER && Double.isInfinite(newUb)) {
                 varStatus[varIdx] = BasisSnapshot.AT_LOWER;
+            } else if (varStatus[varIdx] == BasisSnapshot.FREE) {
+                if (!Double.isInfinite(newLb)) {
+                    varStatus[varIdx] = BasisSnapshot.AT_LOWER;
+                } else if (!Double.isInfinite(newUb)) {
+                    varStatus[varIdx] = BasisSnapshot.AT_UPPER;
+                }
             }
         }
 
         // Run short dual simplex probe (always refactorize only if needed, and on restore refactorize if basis changed)
         LpResult res = solveInternal(iterLimit, !hasHotLU);
+
+        // Ensure cost perturbation from probe never leaks back to parent solver state
+        if (perturbed) {
+            System.arraycopy(origCost, 0, cost, 0, totalCols);
+            perturbed = false;
+        }
 
         // Restore exact state
         boolean basisChanged = false;
@@ -487,7 +509,12 @@ public final class DualSimplexSolver {
         System.arraycopy(sbSavedUb, 0, ub, 0, n);
         System.arraycopy(sbSavedLb, 0, savedNodeLb, 0, n);
         System.arraycopy(sbSavedUb, 0, savedNodeUb, 0, n);
-        if (basisChanged || !wasHot || lu.getEtaCount() > 0) {
+        if (wasHot && lu.getRefactorCount() == prevRefactors && lu.getEtaCount() >= prevEtas) {
+            if (lu.getEtaCount() > prevEtas) {
+                lu.truncateEtas(prevEtas);
+            }
+            hasHotLU = true;
+        } else {
             hasHotLU = false;
         }
         return res;
