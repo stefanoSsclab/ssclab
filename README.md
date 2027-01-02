@@ -22,13 +22,13 @@
 <dependency>
     <groupId>org.ssclab</groupId>
     <artifactId>SSC-LP</artifactId>
-    <version>5.2.0</version>
+    <version>5.2.1</version>
 </dependency>
 ```
 
 ### Gradle
 ```groovy
-implementation 'org.ssclab:SSC-LP:5.2.0'
+implementation 'org.ssclab:SSC-LP:5.2.1'
 ```
 
 ---
@@ -111,11 +111,7 @@ public class LpExample {
             System.out.println("Reduced costs : " + Arrays.toString(dual.getReducedCosts()));
 
             // Export full solution (primal + dual + metadata) as formatted JSON
-            String json = lp.getSolutionAsJson(
-                    SolutionDetail.INCLUDE_META,
-                    SolutionDetail.INCLUDE_CONSTRAINT,
-                    SolutionDetail.INCLUDE_DUAL_SOLUTION
-            ).formatted(true).toString();
+            String json = lp.getSolutionAsJson().formatted(true).toString();
             System.out.println(json);
         }
     }
